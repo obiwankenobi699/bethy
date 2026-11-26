@@ -1,0 +1,9 @@
+default: ASK
+rules:
+  - {tool: "reminders.*", action: ALLOW}
+  - {tool: "notes.*", action: ALLOW}
+  - {tool: "browser.read", action: ALLOW}
+  - {tool: "pomerado.*", authority: read, action: ALLOW}
+  - {tool: "pomerado.*", authority: write, action: ASK}
+  - {tool: "whatsapp.send", to: not_owner, action: ASK}
+  - {tool: "payments.*", action: DENY}
