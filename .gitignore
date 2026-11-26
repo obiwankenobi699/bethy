@@ -1,0 +1,8 @@
+.env
+store/
+*.db
+*.sqlite
+__pycache__/
+.venv/
+node_modules/
+integrations/*/node_modules/
