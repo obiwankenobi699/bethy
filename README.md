@@ -1,50 +1,137 @@
 # BETHY
 
-BETHY is a small personal assistant that receives WhatsApp messages through either Meta's official Cloud API or the local REST endpoint in [the owner's WhatsApp bridge fork](https://github.com/obiwankenobi699/whatsapp-mcp). It reads attendance from a configured college website in a headless browser and accepts requests only from `ALLOWED_NUMBER`. The older design study is in `REPORT_AND_HERMES_VERDICT.md`.
+BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit local memory. It receives messages through either Meta's official Cloud API or a local Go bridge for a personal linked account. A persistent Rust `orchestrator` routes commands and applies `policy.yaml`; Python handles the browser, encrypted credentials, memory, and replies. Website MCP generation is available through the included Pomerado source. The earlier design study is in `REPORT_AND_HERMES_VERDICT.md`.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `bethy/` | Python agent, browser, credentials, and MCP registry |
+| `orchestrator/` | Rust command router and policy gate |
+| `services/site_mcp/` | Pomerado source for generating website MCP integrations |
+| `services/whatsapp_bridge/` | WhatsApp bridge source for a personal linked account |
+| `scripts/` | Local setup and service source updates |
+| `data/`, `integrations/` | Ignored runtime state and generated site integrations |
+
+Both service source trees are regular repository files, so a published checkout contains the code needed to build them. Their original repositories and pinned revisions are recorded in `services/upstreams.json`; their licenses remain in each source tree. Build output, login sessions, and credentials stay outside Git.
+
+## Requirements
+
+- Linux or macOS, Python 3.11+, and a working Chromium installation through Playwright.
+- Rust/Cargo for `orchestrator/`, Node 24.21+ with Corepack for `services/site_mcp/`, and Go for the personal WhatsApp bridge. `mise` can install the pinned Rust, Node, and Go versions during setup.
+- A dedicated WhatsApp number. Choose **one** transport: Meta Cloud API or the personal linked-account bridge.
+- For attendance, the real HTTPS portal URLs and CSS selectors. The supplied `sites.example.json` is only a template.
+- An OpenAI API key only if you want Pomerado to **create** a new website integration. BETHY's existing attendance lookup and memory commands do not need that key.
 
 ## What works in this version
 
 - Verifies Meta webhook subscriptions and checks the signature of incoming webhook requests.
 - Deduplicates message IDs and ignores messages from numbers other than the owner.
+- Routes commands and enforces allow/ask/deny decisions in the Rust orchestrator. Actions requiring approval are unavailable until an approval flow exists.
 - Accepts `check attendance`, `check attendance college`, and `help` over WhatsApp.
 - Keeps explicit local memories with `remember <fact>`, `recall [topic]`, and `forget <memory ID>`. These are searchable notes in SQLite, inspired by [Supermemory's Instinct teardown](https://supermemory.ai/blog/reverse-engineering-instinct-memory/) and [Hermes's bounded memory and session search](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/memory.md). Memories are not sent to Supermemory or any other service.
 - Logs into a site configured in `sites.json` using Playwright Chromium and returns text from its attendance element.
 - Stores named site usernames and passwords encrypted in a local SQLite database. The encryption key lives in `.env`, outside the database. Credentials are entered through a local terminal, never over WhatsApp. Only sites with a `sites.json` profile can be used for attendance lookup.
 
-This version supports read-only attendance lookup, explicit fact memory, and a local MCP server/catalog. It does not yet handle CAPTCHA, one-time passwords, single sign-on, arbitrary website tasks, or an LLM planner. A real college profile needs the portal URL and its form selectors.
+The message path is: WhatsApp transport → owner and duplicate checks → Rust policy decision → Python action → reply to `ALLOWED_NUMBER`. Policy decisions of `ASK` do not execute because an approval flow is not implemented yet.
 
-## Setup
+## Install and configure
 
-Requires Python 3.11+ and either a Meta WhatsApp Cloud API number or the Go bridge from the owner's fork. The Cloud API also needs a public HTTPS URL for Meta's webhook. The server binds to localhost; put a trusted HTTPS reverse proxy or tunnel in front of it. Run this from the repository root:
+From the repository root, run one setup command. Use `--bridge` if you will connect a personal WhatsApp account; omit it for Cloud API only.
 
 ```sh
 python scripts/setup.py --bridge
+# or: python scripts/setup.py
 ```
 
-Setup creates `.venv`, installs Chromium and Python dependencies, clones and builds the owner's fork under ignored `data/`, creates `.env` with an encryption key, and registers the BETHY and Pomerado MCP servers locally. It does not overwrite existing credentials or site profiles. Omit `--bridge` for Cloud API only. Fill in `ALLOWED_NUMBER` with your own phone number in international format without `+`. Update `sites.json` with the real HTTPS login and attendance URLs and CSS selectors. Profile names must be simple identifiers such as `college`. The example URLs are placeholders.
+Setup creates `.venv`, installs the Python package and Chromium, builds the release `orchestrator` binary and Pomerado, and writes `.env` and `sites.json` if absent. `--bridge` also builds the Go bridge into `data/bridge-runtime/`. No upstream clone is needed. Existing credentials and site profiles are preserved.
 
-Save a site login locally:
+1. In `.env`, replace `ALLOWED_NUMBER` with your number in international format without `+`, for example `919876543210`. The setup generated `BETHY_SECRET_KEY` encrypts site credentials. Keep it private and back it up separately.
+2. In `sites.json`, replace the example college URLs and CSS selectors with the real login and attendance page details. Profile names are simple identifiers such as `college`; both URLs must use HTTPS. Add more profiles for more sites.
+3. Save each site's username and password in the local encrypted store. This terminal command prompts for both values without sending them through WhatsApp:
+
+
+   ```sh
+   .venv/bin/bethy-credentials set college
+   ```
+
+4. Start **one** of the WhatsApp transports below. Send `help` from `ALLOWED_NUMBER`, then `check attendance college`. The bridge and Cloud API must not use the same number at the same time.
+
+### Meta Cloud API
+
+Fill in `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, and `WHATSAPP_API_VERSION` in `.env`, then start the webhook server:
 
 ```sh
-.venv/bin/bethy-credentials set college
+.venv/bin/bethy
 ```
 
-For the **official Cloud API**, fill in the `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, and `WHATSAPP_API_VERSION` fields, then run `python -m bethy.main`. In Meta's configuration, subscribe the app to message webhooks at `https://YOUR_HOST/webhook` using the same verify token.
+The server listens on `127.0.0.1:8000`. Expose `https://YOUR_HOST/webhook` through a trusted HTTPS reverse proxy or tunnel, and subscribe Meta's message webhook using the same verify token. GET `/webhook` verifies the subscription; POST `/webhook` verifies Meta's request signature before processing messages.
 
-For a **personal linked account**, run `data/whatsapp-mcp/whatsapp-bridge/bethy-whatsapp-bridge` from its `whatsapp-bridge` directory and scan its QR code, then run `.venv/bin/bethy-bridge` from the repository root. Setup sets `WHATSAPP_BRIDGE_DB` automatically and patches the local fork to bind its unauthenticated REST port to localhost. BETHY reads only new messages after it starts and calls `/api/send` directly. Use a dedicated WhatsApp number. Do not run both transports against the same number at once.
+### Personal linked account
+
+Start the Go bridge in its runtime directory. Scan the QR code with the dedicated WhatsApp account, then start BETHY's bridge reader in another terminal:
+
+```sh
+cd data/bridge-runtime
+./bethy-whatsapp-bridge
+```
+
+```sh
+.venv/bin/bethy-bridge
+```
+
+Run the second command from the repository root. Setup sets `WHATSAPP_BRIDGE_DB` to the bridge's local SQLite store. The bridge source is in `services/whatsapp_bridge/`; BETHY builds a temporary copy that binds its unauthenticated REST endpoint to localhost. The reader processes new messages after startup, accepts direct messages only from `ALLOWED_NUMBER`, and sends replies through `/api/send`. Pairing the phone requires a one-time QR scan; a fresh checkout contains no session credentials.
+
+## Owner commands
+
+| Message | Result |
+| --- | --- |
+| `help` | Show available commands |
+| `check attendance [site]` | Read the configured site's attendance element in headless Chromium |
+| `remember <fact>` | Save an explicit note of up to 500 characters |
+| `recall [topic]` | Search saved notes |
+| `forget <memory ID>` | Delete a saved note |
+
+With one site profile, `check attendance` can omit the site name. Browser reads use a fresh temporary context and return at most 2,000 characters. Messages that do not map to an allowed action receive a policy or help response. Do not send passwords or tokens as memory notes.
 
 ## Website MCP integrations
 
-The local registry is `data/mcp_registry.json`. Run `.venv/bin/bethy-registry list` to see servers or `export` to produce standard `mcpServers` JSON. Listing or exporting automatically discovers Pomerado launchers under `integrations/`; `.venv/bin/bethy-registry sync` also refreshes the catalog directly. BETHY exposes `list_sites`, `check_attendance`, and `recall_memory` through its own stdio server. Pomerado's mint server is registered when Node is present. It needs `OPENAI_API_KEY` in its process environment to **create** a site integration; creation uses paid model calls. The current WhatsApp agent does not yet plan or call arbitrary catalog tools.
+Setup registers BETHY's own stdio MCP server and the source-built Pomerado minter in `data/mcp_registry.json`. BETHY's server offers `list_sites`, `check_attendance`, and `recall_memory`. Inspect or export the catalog with:
 
-[Pomerado](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) generates local site MCP tools. [Parse.bot](https://www.ycombinator.com/companies/parse-bot) instead hosts APIs derived from website network calls; its reported speedup is a vendor claim, not a BETHY measurement. Parse needs an account and API key and is not connected here.
+```sh
+.venv/bin/bethy-registry list
+.venv/bin/bethy-registry export
+```
 
-To use more than one site, add profiles to `sites.json` and include the profile name in the request.
+`export` prints standard `mcpServers` JSON for a compatible client. Pomerado starts from `services/site_mcp/dist/` and offers tools to mint website integrations. Give its process `OPENAI_API_KEY` through the MCP client's environment; minting makes paid model calls. Follow [Pomerado's getting-started guide](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) for the client-specific connection and mint prompts. A completed integration is written under ignored `integrations/`; refresh the catalog with `.venv/bin/bethy-registry sync` or `list`. Its generated `mcp.mjs` and `mcp.json` are then registered as a local server.
+
+`bethy/mcp/server.py` serves built-in tools; `bethy/mcp/registry.py` stores launch commands. To register another local stdio server, run `.venv/bin/bethy-registry add NAME EXECUTABLE [ARGS...]`; `remove NAME` removes it. The Rust policy gate controls BETHY's own calls. Clients using an exported catalog must enforce their own permissions. The WhatsApp agent currently does not plan, mint, or invoke arbitrary catalog tools on its own.
+
+[Pomerado](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) generates local site MCP tools. [Parse.bot](https://www.ycombinator.com/companies/parse-bot) instead hosts APIs derived from website network calls; its reported speedup is a provider claim, not a BETHY measurement. Parse needs an account and API key and is not connected here.
+
+## Updating service source
+
+The full upstream source and licenses are checked into `services/` as ordinary files, with source URLs and commit IDs in `services/upstreams.json`. They are not Git submodules, so contributors do not need a separate clone command. To update both services:
+
+```sh
+python scripts/update_services.py
+git diff -- services/
+python scripts/setup.py --bridge
+```
+
+The updater fetches fresh upstream snapshots and refuses to run while `services/` has uncommitted changes. Review upstream changes and license files before committing them. Setup itself never changes tracked service source; BETHY's bridge listen-address adjustment applies only to a temporary build copy. Build artifacts and phone sessions stay under ignored paths.
 
 ## Security and data
 
-The local `data/bethy.sqlite3` file contains encrypted site credentials, plaintext memory notes, and processed message IDs. Back up the encryption key separately; losing it makes saved credentials unreadable. Do not commit `.env`, `sites.json`, `data/`, WhatsApp tokens, or site passwords. The browser uses a fresh, temporary context for each lookup and does not save session cookies. Site text is returned as data; it is never treated as instructions. Do not send passwords in WhatsApp messages or save them as memory notes.
+The local `data/bethy.sqlite3` file contains encrypted site credentials, plaintext memory notes, and processed message IDs. Back up `BETHY_SECRET_KEY` separately; losing it makes saved credentials unreadable. Do not commit `.env`, `sites.json`, `data/`, `integrations/`, WhatsApp tokens, or site passwords. The browser uses a fresh temporary context for each lookup and does not save session cookies. Site text is returned as data; it is never treated as instructions. Do not send passwords in WhatsApp messages or save them as memory notes.
+
+## Current limits
+
+- Attendance needs a configured profile and saved login; there is no general website agent yet.
+- CAPTCHA, one-time passwords, single sign-on, and arbitrary form workflows are not implemented.
+- Pomerado can create integrations for a connected MCP client, but BETHY's WhatsApp agent does not autonomously mint or use them.
+- Policy actions marked `ASK` remain blocked until an owner approval flow exists.
 
 ## Development
 
-Source lives in `bethy/`: `main.py` handles Cloud API webhooks, `bridge.py` connects to the personal account bridge, `credentials.py` manages encrypted logins, `browser.py` reads sites, and `registry.py` manages local MCP launchers. No formatter, linter, or automated test suite is configured yet. `policy.yaml` is a design artifact from the earlier plan and is not loaded by this read-only implementation.
+Source lives in `bethy/`: `main.py` handles Cloud API webhooks, `bridge.py` connects to the personal account bridge, `orchestrator.py` connects to the Rust router, `credentials.py` manages encrypted logins, `browser.py` reads sites, and `mcp/` exposes tools and manages launchers. `orchestrator/` holds the native router and policy gate; `policy.yaml` is loaded by that process at startup. BETHY has no automated test suite yet. Pomerado's own build scripts and checks remain in `services/site_mcp/`. To validate a local build without running feature tests, use `python scripts/setup.py --bridge` and `git diff --check`.

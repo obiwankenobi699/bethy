@@ -21,7 +21,7 @@ dependencies = [
 bethy = "bethy.main:run"
 bethy-credentials = "bethy.credentials:main"
 bethy-bridge = "bethy.bridge:main"
-bethy-registry = "bethy.registry:main"
+bethy-registry = "bethy.mcp.registry:main"
 
 [tool.setuptools.packages.find]
 include = ["bethy*"]

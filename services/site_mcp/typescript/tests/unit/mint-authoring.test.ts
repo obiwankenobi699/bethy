@@ -1,0 +1,2441 @@
+import { createHash } from "node:crypto";
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Script } from "node:vm";
+import type { SkillDescriptor } from "@openai/agents/sandbox";
+import { Effect, Either, JSONSchema, Schema } from "effect";
+import { expect, it } from "vitest";
+import parser from "../../authoring/examples/parser.js";
+import { detailNavigation } from "../../authoring/examples/navigation.js";
+import authEntry from "../../authoring/examples/auth-entry.js";
+import bookSeat from "../../authoring/examples/caller-choice.js";
+import dialogPicker from "../../authoring/examples/dialog-picker.js";
+import placeOrder from "../../authoring/examples/write-session.js";
+import { selectInvoiceLayout } from "../../authoring/examples/variants.js";
+import {
+  guardianPublicationPolicy,
+  publicationApprovedChoicePolicy,
+  publicationLiveTestsPolicy,
+  publicationOutputPolicy,
+  publicationWriteOutcomePolicy,
+  publicationWritePathPolicy,
+} from "../../src/guardian/publication.js";
+import {
+  guardianExecutionPolicy,
+  nativeExecutionEnvironment,
+} from "../../src/guardian/execution-policy.js";
+import { ExecutionRequest } from "../../src/mint/contracts.js";
+import { inputFeedbackInstruction } from "../../src/mint/input-feedback.js";
+import {
+  type AuthoringOptions,
+  loadAuthoringSkills,
+  loadWorkspaceGuide,
+} from "../../src/mint/skills.js";
+import { ExecutionContext, makeEffectJournal } from "../../src/runtime/context.js";
+import { Deadline } from "../../src/runtime/deadline.js";
+import { readBackMatches, sameText } from "../../src/runtime/text.js";
+import { offlineKernel } from "../support/offline-kernel.js";
+import { executeKernelOperation } from "../../src/runtime/kernel-operation-run.js";
+import { runLocalOperation } from "../../src/execution/local-operation.js";
+import { createLocalWorkspace } from "../../src/execution/local-workspace.js";
+
+it("loads modular skill references and keeps auth discovery outside managed login", async () => {
+  expect("websiteAuth" in authEntry).toBe(false);
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const skill = (name: string) => skills.find((entry) => entry.name === name);
+  expect(new Set(skills.map((entry) => entry.name)).size).toBe(skills.length);
+  // Host tool descriptions, failure guidance and AGENTS.md send the agent to these skills by path.
+  for (const name of ["writes"]) expect(skill(name)).toBeDefined();
+  expect(skill("writes")?.references).toHaveProperty("write-session.ts");
+  expect(skill("writes")?.references).toHaveProperty("write-readback.ts");
+  expect(skill("core")?.references).toHaveProperty("native-page.ts");
+  expect(skill("core")?.references).toHaveProperty("navigation.ts");
+  expect(skill("auth")?.references).toHaveProperty("auth-entry.ts");
+  expect(skill("forms")?.references).toHaveProperty("custom-selection.ts");
+  expect(skill("forms")?.references).toHaveProperty("dialog-picker.ts");
+  expect(skill("caller-input")?.references).toHaveProperty("caller-choice.ts");
+  // The testing skill is shared text; its capture reference is another host's.
+  expect(skills.map((entry) => entry.name)).toStrictEqual([
+    "core",
+    "search",
+    "auth",
+    "testing",
+    "pagination",
+    "forms",
+    "writes",
+    "cart",
+    "caller-input",
+    "publication",
+  ]);
+  expect(skill("testing")?.references).toStrictEqual({});
+});
+
+/*
+ * The shared text names a few skills and reference sections only another host installs, for
+ * features the local minter's preamble tells it to ignore: browser recovery, offline commands,
+ * captures and maintenance. Every other name loads or installs locally.
+ */
+const hostedOnlyGuides = new Set([
+  ".agents/browser-recovery/SKILL.md",
+  "reference/offline-commands.md",
+  "reference/captures.md",
+  "reference/maintenance.md",
+]);
+
+it("names only skills that load and workspace sections that install, or hosted-only ones", async () => {
+  const skills = new Set(
+    (await Effect.runPromise(loadAuthoringSkills("typescript/authoring"))).map(
+      (skill) => skill.name,
+    ),
+  );
+  const guide = await Effect.runPromise(loadWorkspaceGuide("typescript/authoring"));
+  expect(guide.files.get("AGENTS.md")).toBe(guide.instructions);
+  const hostedNamed = new Set<string>();
+  for (const text of guide.files.values()) {
+    for (const [path, name = ""] of text.matchAll(/\.agents\/([a-z-]+)\/SKILL\.md/gu))
+      if (hostedOnlyGuides.has(path)) hostedNamed.add(path);
+      else expect(skills).toContain(name);
+    for (const [path] of text.matchAll(/reference\/[a-z-]+\.md/gu))
+      if (hostedOnlyGuides.has(path)) hostedNamed.add(path);
+      else expect(guide.files.has(path)).toBe(true);
+  }
+  // A hosted-only name that loads locally, or that no shared text names, is a stale entry.
+  expect([...hostedNamed].sort()).toStrictEqual([...hostedOnlyGuides].sort());
+  for (const path of hostedOnlyGuides) {
+    expect(guide.files.has(path)).toBe(false);
+    expect(skills.has(/^\.agents\/([a-z-]+)\//u.exec(path)?.[1] ?? "")).toBe(false);
+  }
+});
+
+const sectionMarker =
+  /<!-- pomerado:section ([a-z0-9.-]+)(?: -->|:start\n[\s\S]*?\npomerado:section \1:end -->)/g;
+
+const authoringCopy = async (edit: (path: string, text: string) => string) => {
+  const root = await mkdtemp(join(tmpdir(), "pomerado-authoring-"));
+  await cp("typescript/authoring", root, { recursive: true });
+  for (const entry of await readdir(root, { recursive: true, withFileTypes: true }))
+    if (entry.isFile() && entry.name.endsWith(".md")) {
+      const path = join(entry.parentPath, entry.name);
+      await writeFile(path, edit(path, await readFile(path, "utf8")));
+    }
+  return root;
+};
+
+/** What a host that supplies its own text does first: every section gets the host's text. */
+const composeHostText = (text: string) =>
+  text.replace(sectionMarker, (_match, id: string) => `host text for ${id}`);
+
+const contents = (skills: readonly SkillDescriptor[]) =>
+  skills.map((skill) => {
+    if (!(skill.content instanceof Uint8Array)) throw new Error(`${skill.name} is not bytes`);
+    return new TextDecoder().decode(skill.content);
+  });
+
+/*
+ * The minter reads the publication review's rules for live tests and output while it explores, so
+ * it gathers that evidence before its first publication instead of learning it from a denial. The
+ * file is the text the review reads, so a policy change reaches the minter in the same release.
+ */
+it("installs the publication review's test, output and write path rules for the minter", async () => {
+  const rules = `${publicationLiveTestsPolicy}\n\n${publicationOutputPolicy}\n\n${publicationWriteOutcomePolicy} ${publicationWritePathPolicy}`;
+  for (const part of [
+    publicationLiveTestsPolicy,
+    publicationOutputPolicy,
+    publicationWriteOutcomePolicy,
+    publicationWritePathPolicy,
+  ])
+    expect(guardianPublicationPolicy).toContain(part);
+  const root = await authoringCopy((_path, text) => composeHostText(text));
+  try {
+    // Every host gets the same file, whether it loads standalone text or composes its own.
+    for (const guide of [
+      await Effect.runPromise(loadWorkspaceGuide("typescript/authoring")),
+      await Effect.runPromise(loadWorkspaceGuide(root, (text) => text)),
+    ]) {
+      expect(guide.files.get("reference/publication-review.md")).toBe(rules);
+      expect(guide.instructions).toContain(
+        "- `reference/publication-review.md` holds the rules Guardian's publication review applies",
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("loads standalone text by default", async () => {
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const guide = await Effect.runPromise(loadWorkspaceGuide("typescript/authoring"));
+  for (const text of [...contents(skills), ...guide.files.values()])
+    expect(text).not.toContain("<!-- pomerado:");
+});
+
+it("reads every skill and guide file through a host's render, with its key", async () => {
+  const root = await authoringCopy((_path, text) => composeHostText(text));
+  const keys: string[] = [];
+  // A host that composed the directory keeps its text and refuses any section it left.
+  const composed = (text: string, sectionKey: string) => {
+    keys.push(sectionKey);
+    if (text.includes("pomerado:")) throw new Error("Uncomposed section");
+    return text;
+  };
+  try {
+    const skills = await Effect.runPromise(loadAuthoringSkills(root, composed));
+    const guide = await Effect.runPromise(loadWorkspaceGuide(root, composed));
+    for (const [index, skill] of skills.entries())
+      expect(contents(skills)[index]).toBe(
+        await readFile(join(root, skill.name, "SKILL.md"), "utf8"),
+      );
+    expect(guide.instructions).toBe(await readFile(join(root, "workspace/AGENTS.md"), "utf8"));
+    expect(guide.instructions).toContain("host text for ");
+    // Skills load concurrently, so their keys arrive in any order before the guide's.
+    expect(keys.slice(0, skills.length).sort()).toEqual(skills.map((skill) => skill.name).sort());
+    expect(keys.slice(skills.length)).toEqual(["agents", "guide"]);
+    const refused = { _tag: "Left", left: { code: "Unavailable" } };
+    expect(
+      await Effect.runPromise(Effect.either(loadAuthoringSkills("typescript/authoring", composed))),
+    ).toMatchObject(refused);
+    expect(
+      await Effect.runPromise(Effect.either(loadWorkspaceGuide("typescript/authoring", composed))),
+    ).toMatchObject(refused);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/*
+ * Guidance about the operation SDK, schemas, page readiness, sign-in, caller questions, forms,
+ * pagination and writes is shared text, so a host that composes its own text into the named
+ * sections keeps it, and the local host reads it too. One line from each shared place, with its
+ * whitespace collapsed.
+ */
+const sharedGuidance: readonly (readonly [string, string])[] = [
+  [
+    "core",
+    "A `secret` answer comes back as a handle such as `{{secret.s1}}`, never the value, which you never see.",
+  ],
+  [
+    "core",
+    "An operation is `defineOperation({ name, input, output }, async ({ kernel, sessionId, siteOrigin, siteDomain, input, decideDialog, ask, waitPastChallenge, verified, remainingMs, errors }) => ...)`.",
+  ],
+  ["core", "- Make one execute call per operation."],
+  ["core", "- The code works for every value the schema accepts."],
+  [
+    "core",
+    "- Match the caller's proper nouns, such as places, venues and company names, with a fuzzy match that accepts the usual forms of the same name, such as a name with or without its accents (Abaca for Abacá), or a city alone or with its state and country after a comma. Never require an exact match. A name with words added or dropped is a looser match, which a read picks and a write asks about, as above. `sameText` from `pomerado/runtime` matches a name that differs only in case, accents, spacing, apostrophes, periods, commas or hyphens, or in a word the site writes short, such as St-Jean for Saint-Jean, but not one with a word added or dropped. Prefer it for confirming the pick, so the read-back agrees with the choice, but not for choosing from a list, where a short label can match a longer name it isn't, such as UK for Ukraine. When more than one option matches equally, a read may take the first in the site's order and return the one it used, as the site labels it; a write asks the caller to choose among them with a declared choice question, or refuses with `InvalidInput`, `field` that input and `available` listing each match, each selecting exactly one, before any commit mark. An address, pickup or drop-off value is the exception: only the address helpers choose it (above).",
+  ],
+  // A value the caller names goes through the site's own search, not only a menu the page shows.
+  [
+    "core",
+    "- Look up anything the caller names that the site can search, such as a place, business, product, provider or record, through the site's own search, typeahead or picker, rather than matching only the options the page already shows, such as a menu of popular choices or the page's buttons, or a list or aliases of your own: the site's search finds what no menu lists. Trying the shown options first is fine when the tool falls back to that search for any other value. When the site's only control for the value is a fixed list, the input is an enum of that list, as above. In a signed-in tool where adding an entry saves it to the account, such as a new address or payee, matching the account's saved entries is fine.",
+  ],
+  ["search", "Look up a value the caller names as the core skill's input schema says."],
+  ["core", "Take the site origin from the context's `siteOrigin`."],
+  ["core", "The tools and the files you may edit are in `AGENTS.md`."],
+  ["core", "Read their bodies only when useful."],
+  [
+    "core",
+    "Inspect login markup using reviewed read-only `explore` without private credential injection.",
+  ],
+  ["core", "Only the host requests website credentials, and only during `authenticate`."],
+  ["auth", "Sign-in pages are often slow, and the next screen can take a while to show."],
+  [
+    "auth",
+    "After a step whose submit the host clicked, its result names `captures/after-submit/<step>.json` (`nextScreen`)",
+  ],
+  // A run on a saved session can start past a chooser that shows right after sign-in, so the build
+  // exercises a chooser step from both starts.
+  [
+    "auth",
+    "Record an authorized choice and its following Continue as separate steps. Prefer exercising a chooser step from both starts in the build, right after a sign-in and from a saved session already past the chooser.",
+  ],
+  [
+    "caller-input",
+    "Use a published input instead whenever the value is stable and the caller can supply it up front",
+  ],
+  ["caller-input", "One ask takes up to eight questions, with up to 50 options per choice."],
+  [
+    "caller-input",
+    "A read build's example run, or a write build's `act` step, asks the build's owner through the same request",
+  ],
+  [
+    "forms",
+    "Derive `getByRole` names from a scoped `locator.ariaSnapshot()` or a retained ARIA snapshot.",
+  ],
+  ["forms", "Preserve add/replace and single/multiple intent."],
+  ["forms", "- Walk every step for real, in the session, with the caller's values."],
+  [
+    "pagination",
+    "Spread `listInputFields` into the input schema's fields and `listOutputFields` into the output schema's",
+  ],
+  ["pagination", "Never recreate a hold, draft, upload, payment token or write in order to page."],
+  // A request for the whole list in one result still gets one page per call, so a call never
+  // reads every page of a long list at once.
+  [
+    "pagination",
+    "returns one page per call and a cursor for the next, even when the request asks for the whole list in one result.",
+  ],
+  ["writes", "A write build changes something real on the caller's account"],
+  ["writes", "Prefer confirming the write from its commit request."],
+  ["writes", "- When a read-back is needed, the first one that matches confirms the write; stop there."],
+  ["writes", "- State from before the write never matches."],
+  [
+    "writes",
+    "Write `src/tool.mjs`, the `playwright` version: a Kernel script running the whole flow",
+  ],
+  [
+    "writes",
+    "Call `finish_build` with entrypoint `src/tool.mjs` and the confirming step's `executionId`",
+  ],
+  [
+    "workspace/AGENTS.md",
+    "This file is the workspace `AGENTS.md`: the host loads it as your instructions on every turn",
+  ],
+  [
+    "workspace/AGENTS.md",
+    "**Load large content progressively.** Know a file's size before reading it:",
+  ],
+  [
+    "workspace/AGENTS.md",
+    "Follow these stages in order: 1. Discover the public login entry using execute purpose `explore` with `liveBrowser`.",
+  ],
+  [
+    "workspace/AGENTS.md",
+    "- When the execute receipt explicitly has `retryable:true` and `reviewDispatch:not_sent`, resubmit that same execution",
+  ],
+  [
+    "workspace/AGENTS.md",
+    "Give the evidence in `intent` and a plain one- or two-sentence `explanation` for the caller",
+  ],
+  ["workspace/AGENTS.md", "Do not manufacture success from model prose."],
+  [
+    "publication",
+    "Read this before your first `finish_build`. `finish_build` asks the host to review the current source and publish it against an execution that already ran",
+  ],
+  // One finish_build returns every refusal of its submission, so one round fixes them all.
+  [
+    "publication",
+    "One result holds every refusal found in that submission: Guardian's findings, and in `alsoRefused` each other host refusal with its own `reason` and `instruction`.",
+  ],
+  [
+    "publication",
+    "- Published files are all of `src/`, the named entrypoints and any `explore/`, `test/` or `scratch/` module they import",
+  ],
+  ["publication", "## Never put these in published files"],
+  // A list whose site rarely shows an empty state still publishes: a no-results case is preferred
+  // when the build finds one, and neither skill names it as a gap.
+  [
+    "testing",
+    "Without a no-results answer, move on: it needs no `notTested` entry and no question.",
+  ],
+  ["publication", "and untested (such as a later page or another layout, live)."],
+  // A part of the output that only some inputs show, such as a date a record has only in one
+  // state, may have no case that shows it, and the owner may have no input that does either. A
+  // build that asked the owner for one and got none ended with no tool, so the publication skill
+  // prefers listing that part as not tested and leaving it out of the description.
+  [
+    "publication",
+    "When a claimed part of the output only appears for some inputs and no case you can run shows it, prefer listing it in `notTested` with the reason and leaving it out of the description. Prefer that over asking the owner for evidence they may not have.",
+  ],
+  [
+    "publication",
+    "| `reason` | `input_feedback_unresolved` | The feedback rounds are spent | End the attempt; do not execute again |",
+  ],
+  [
+    "publication",
+    "A rejection never authorizes repeating a claimed example or a write that may have committed.",
+  ],
+  [
+    "workspace/AGENTS.md",
+    "## Publication Read .agents/publication/SKILL.md before your first `finish_build`",
+  ],
+  [
+    "workspace/AGENTS.md",
+    "Keep the build's own execution and result separate from future code publication.",
+  ],
+  // A write proves itself with `verified()` and no argument, whatever it read back.
+  [
+    "core",
+    "- After a write, call `verified()` with no argument just before returning, once a call has read the result back, either the site's confirmation for this submission or the saved state. Return the confirmation number or record in the output. Without it the write stays a possible effect.",
+  ],
+  // A browser version prefers the page's controls to URLs it builds, and opens a caller's URL on
+  // the site unchanged.
+  [
+    "core",
+    "For a detail read whose input is the record's page URL, check that it is https on the tool's site and open it unchanged.",
+  ],
+  [
+    "workspace/AGENTS.md",
+    "A URL the caller supplied, on the tool's site, may be opened unchanged: the build's start page, or a URL input such as a product or listing page, which a details tool takes as input and opens directly.",
+  ],
+  // A value the request gave that the site does not offer goes to the owner before the build ends.
+  [
+    "workspace/AGENTS.md",
+    "ending, and the build goes on. Before ending blocked because a value the request gave is unavailable or invalid on the site, such as a time slot the site does not offer that day, a date outside its calendar or a name it does not list, ask the owner with `request_input` to revise it or stop, as the key rules say. End blocked only when they stop or their answer cannot be met either. A read whose bad value is its example's record proves the tool on another record first (\"Reads, writes and examples\"). In maintenance, follow the intake screen instead. Give the evidence in `intent`",
+  ],
+  // A form can open filled in from an earlier search, so the code first sets or clears every field
+  // it fills. Only what the caller asked for decides whether a tool books or refuses, each check
+  // guards the caller's request or the tool's own change and passes where the task went right,
+  // every listed option gets read, a repair fixes a broken input but keeps a caller's documented
+  // design decision, a fix covers every required control the input has no value for rather than
+  // the one that failed, and a format read from one sample breaks on the next value, so the
+  // minter reads it off the page.
+  [
+    "core",
+    "never just the example's value. The example's values are one case, never limits. A form can open filled in from an earlier search: first set or clear every field the code fills, and don't rely on what a field showed before. - Prefer keying only on what the caller asked for. A detail that changes from one listing to the next, such as a seating label or a room name, shouldn't decide whether the tool books or refuses unless the caller chose it. A tool's check guards what the caller asked for or what the tool itself changes: it proves the caller's request before the step it guards and the tool's own change after it, stops on anything else only for a problem the page shows, not for something it can't find, and passes on every page where the task went right. Compare a value with the caller's input only where the page shows it in full; a summary that shows only part of it is unknown, not a mismatch. A repair narrows a check that stopped a run where the task went right, or removes it when it guards neither. - Read results for every option the schema lists. When an option leads to a page with a different structure (other fields or sections), handle that layout too, and on a read signed out run it live as a test case (testing skill); an option that only reorders or filters the same rows needs no case of its own. Never return results for another option in its place. - A repair that finds a declared input broken, never applied or always reported unsupported fixes it in the same repair, whether or not a caller is waiting. Keeping a tool's contract means every input and output it declares works, not leaving a broken one as it was. An input whose description starts \"By design:\" is applied in the use it records, a caller's decision: keep that use and its description word for word, and change them only after asking the same design question again (the input schema, \"Inputs that tailor the answer\"). - Prefer fixing the whole class of a failure over its one instance: when the page requires a control the input has no value for, prefer making every such control a declared caller question with the page's live options over throwing for it. - Never derive a format from one sample: not an input format, an element key, a selector, a URL path or a label. A key the page showed for the example's value says nothing about the next value, as when a calendar keyed December 3 as `12-3-2026` where the tool expected `12-03-2026`. Read the format off the page for the value you need, such as the day cell whose visible label or accessible name is the caller's date, or a key the page itself lists, never a key rebuilt from the one you saw. - Inputs are values a caller knows",
+  ],
+  // The minter reads the never-loosened needed values, the facts a caller could use, typed output
+  // and kept rows before it writes the schema and the parser, so a fact the code could not read
+  // fails the output check.
+  [
+    "core",
+    "**Never loosen a value the request needs.** The values the request needs are each value it names, the record's identifier as the site shows it, and the context those depend on as the page shows it, such as dates, a party size or a location. Make each one required and non-null, typed so a value the code could not read fails the output check (`Schema.NonEmptyTrimmedString` for text, `Schema.Int` for a count), never optional, nullable or plain `Schema.Number`, whatever a description says, except as below and for a write's record later cancelled, refunded or deleted (publication skill). A run whose output fails its schema goes to repair. - The owner may settle a different form for every run: in the request's own explicit words, in an answer to your design question or in a task update, such as blank fields returned as empty strings. Publication review honours that decision as stated. Build it that way, and say in the field's description what the owner chose. It never covers a value the page shows that the code failed to read, or anything personal or account-specific. - Type each output field as strictly as its value: required text is non-empty and trimmed (`Schema.NonEmptyTrimmedString`), a date or time keeps its `pattern`, and a field that reports an input's value reuses that input's enum or pattern. Make one optional or nullable only where the page may genuinely not show the value. Trim every string you return from the site before returning it. - The one exception is a record whose own page genuinely does not show the value, such as an item that is sold out and shows no amount, or a listing that shows no date yet. Then the value may be null only together with a field that says why, such as its availability, and both descriptions say so. - Null never covers a value the page shows that the code failed to read: that throws `OperationFailure` naming it. Never turn a read that found nothing into null (`?.innerText ?? null`); a missing element is a failure, not an absence. - Before your first example, list the needed values. If the page may not show one, settle it then: find where the site shows it, on every layout its records use, or ask the owner. **Output fields.** Design the output for what a caller could use, and lean toward more fields and more information rather than the minimum: include the facts about each record or result that a caller could reasonably use to identify, choose, compare or act on it, not only the values the request names. Leave out what is unrelated to the tool's purpose or of no use to a caller. - Keep each value's full displayed text. Read the element that holds the whole value, never a shorter or secondary one. When the page splits one value across elements, such as a maker line above a linked name or an author line above a title, return each part in its own field. Never drop either part. - Prefer a separate typed field for each fact over folding it into another field's text. Never derive a value the page does not show. - A field that is not a needed value is nullable when records on this site can lack it, and it is null exactly when this record does not show it. - Never declare a field the code does not read. A field that is always null, empty or fixed is not a disclosed limit: read it from the page, or leave the field out.",
+  ],
+  // A list returns one page per call and a cursor to the next.
+  [
+    "core",
+    "- A list that can run past one page returns one page per call and a cursor to the next, as the pagination skill says.",
+  ],
+  // Every field is read from the page on every run and typed as the page states it.
+  [
+    "core",
+    "Then, for every field: - Prefer parsing what the page shows into typed fields over returning a result row, card or itinerary as one text blob or summary, and keep every result row of the main list the page shows, up to the call's `limit` (pagination skill). - A new tool's build sees only some of a list's rows, so type each row field that is neither the row's key nor a needed value as `Schema.NullOr(...)` and pass it to `waitForRows` as `optional`; a row that lacks one stays in the list with that field null. - Read every output from the page or response on every run, so every returned field has observable support: never a literal, a default you invented, or a constant `null`, `[]`, `false`, `0` or fixed label where the page can show the value. - Return `null` for a field that is not a needed value only when this record's page lacks it, and an empty list only when the page shows none; never throw for either. When the code cannot read a value the request needs, throw `OperationFailure` naming it; never return a placeholder, a label or another record's value in its place. - One field per fact, as the page states it, and variants as the dimensions and values the page lists. - Prefer numbers for amounts and counts, ISO 8601 for dates and times and minutes for durations; type a date-only value as the runtime's `CalendarDate` (forms skill) and name its zone in its description. A value that does not parse cleanly may be the site's own text; return each time it holds as a timestamp too. Compare a site's date or time with today or now only in the site's or the place's zone, never UTC's: `todayIn` and `zonedTime` from `pomerado/runtime` give both. - Give each time its zone when you can: with a clock time alone, such as \"7:45 PM\" or \"12:38-12:59 AM\", a caller cannot tell which moment it is. Return it as a timestamp with its offset, with `zonedClock` from `pomerado/runtime` for a clock time the page shows, and name the IANA zone the site's text is in,",
+  ],
+  // Output a caller can filter and compare on is parsed into typed fields.
+  [
+    "publication",
+    'did not return is refused (`contract_output_mismatch`). Values the request needs are required and non-null: never loosen one. Only a record whose own page shows no such value may return null, together with a field saying why; a description never excuses a nullable needed value, and Guardian refuses a schema that makes one optional or nullable. The one write exception: when the commit\'s own response or page shows the write went through, and a later read-back of that same record shows it cancelled, refunded or deleted, a value that read-back can no longer show may be optional, and the field\'s description says so. No output is a constant where the page shows a value, and titles and names are returned in full (core skill, output fields). - **Typed output.** Prefer parsing what the page shows into typed fields over returning a result row, card or itinerary as one text blob or summary. Give each fact a caller would filter, sort or compare its own field (core skill, output fields). A flight card reading "XX 234, 7:00 AM-3:31 PM, Nonstop, 5h 31m" should return `{ "flight_number": "XX 234", "departure_time": "2026-11-16T07:00:00-08:00", "arrival_time": "2026-11-16T15:31:00-05:00", "stops": 0, "duration_minutes": 331 }` rather than `{ "summary": "XX 234 7:00 AM ..." }`. The site\'s own text may stand in for one value that truly does not parse, with that field\'s description saying so; a record\'s whole text is only an `include` section (core skill, optional sections). - **Clean output.** Every string is clean displayed text: no code, styles, markup, template leftovers, control labels or repeated entries. `finish_build` refuses an example whose output holds code, styles, markup or template leftovers, and gives the publication review the host\'s other output checks as leads. Check each finding against the page and fix a wrong read in source. A check can be wrong: when a flagged value is correct as returned, such as code on a tool that returns code or the page\'s own text that only resembles code, name its path and check with the reason in `finish_build`\'s `outputOverrides`; Guardian checks the reason against the captures. A field that holds code or markup on purpose may instead declare it with `contentMediaType`, such as `text/javascript`, `text/css` or `text/html`: its findings then name that type and never block, and Guardian checks that the type fits what the field holds. - **Lists.** A tool that returns a list the site can run past one page takes `limit` and `cursor` and returns one page with `next_cursor` (pagination skill), or says the site shows the whole list at once. - **Inputs.**',
+  ],
+  // Rows a filter has not yet applied to are read too early, so the tool waits a bounded time for
+  // most rows to pass and returns what is there after that.
+  ["core", "After a search or a filter, use `waitForChange` on the rows you return"],
+  // A reload after a choice such as a city can drop the search box's suggestions, so the tool
+  // types into the box again.
+  [
+    "core",
+    "After a step that reloads the page, such as choosing a city, prefer typing into the search box again when its suggestions still don't appear after the wait that passed the typing as `action`.",
+  ],
+  // A preselected option that only shares the caller's data, tracks or signs up for marketing is
+  // turned off on every run, with no input and no question.
+  ["core", "- Turn safety defaults off."],
+  // An obvious refusal settles the caller's run at once; one from the tool's own empty read never
+  // claims to be obvious.
+  [
+    "caller-input",
+    'When the refusal is obvious, start the message with "Caller input error:" so the caller gets it at once.',
+  ],
+  // A record whose name differs from the caller's only in case or in a usual form of the same name
+  // is still that record, so a picker's "Add new" row never creates a near-duplicate of it.
+  [
+    "forms",
+    'Prefer matching an existing record by a fuzzy match on its name (core skill), and prefer never picking an "Add new" row when an existing record matches.',
+  ],
+  // A build has no question that takes a file, so a task that needs one the request doesn't carry
+  // ends with a report that names the file for the next build.
+  [
+    "workspace/AGENTS.md",
+    "A build can't ask for a file. When the task needs one the request doesn't carry, say so in report_blocked, naming the file the owner should attach when they build again.",
+  ],
+  // The host takes `owner_declined` only after a confirm answered no, and a confirm asked after
+  // the owner picked a stop option repeats their answer, so a plain go-on-or-stop decision is
+  // asked as a confirm. Going on with a changed task still needs an option pick or their words.
+  [
+    "workspace/AGENTS.md",
+    "When the owner decides only whether to go on as asked or stop, prefer a `confirm` question whose no stops the build over a stop option in a `choice` question, so you can end it as `owner_declined` on their no.",
+  ],
+  // A site can quietly stop answering the data request its results come from while its page shows
+  // its no-results message and another part of the page still shows results for the same inputs.
+  // The skills say what the publication review's "Wrong failure" rule finds, so the minter writes
+  // the failure Guardian expects rather than the empty list it denies.
+  [
+    "search",
+    "got the site's no-results message returns an empty list, never an error, unless other evidence on the same page contradicts it.",
+  ],
+  [
+    "search",
+    "that answer stands. An empty answer that other evidence on the same page contradicts for the same inputs is a failure too: throw `OperationFailure` naming what that evidence shows.",
+  ],
+  [
+    "publication",
+    'a search or filter with no results returns the empty result, never a throw, unless other evidence on the same page contradicts it for the same inputs: then it throws `OperationFailure` naming what that evidence shows ("Wrong failure");',
+  ],
+];
+
+/*
+ * Text both hosts now read word for word, from places that were host sections before: one line
+ * from each, with its whitespace collapsed.
+ */
+const formerSections: readonly (readonly [string, string])[] = [
+  ["core", "Unclear means possible. `websiteEffect: may_have_dispatched` makes that execution's effect possible"],
+  ["auth", "The `loginUrl` you pass on `authenticate` is kept with the sign-in's screens, and every run opens it to sign in."],
+  ["auth", "A run can begin partway through that flow because its bound profile or remembered device omitted an earlier stage."],
+  ["caller-input", "1. Declare every question the run may ask in the contract, `defineOperation({ name, input, output, questions }, ...)`, by id, with its `type` and a short `prompt`."],
+  ["forms", "Filling in or advancing a form that saves data on the site (an application, a profile, a contracting or checkout form) is a write, even when nothing is submitted yet"],
+  ["pagination", "The host signs every cursor and checks it before the next run starts"],
+  ["writes", "- The first `act` step claims the build's write."],
+  ["publication", "- **Login URL.** The `loginUrl` you signed in from is kept with the sign-in's screens, and every run opens it."],
+  ["workspace/AGENTS.md", "Testing a read signed out is your job, never the caller's (.agents/testing/SKILL.md)."],
+  ["workspace/AGENTS.md", "- `src/`: your operation. It exists from the start and is empty until you write to it"],
+  ["testing", "Choose cases that catch actual risk: applied filters, IDs, units, authoritative empty"],
+  ["testing", "Where the host offers `live_tests`, the host runs a read signed out's cases for you in parallel."],
+];
+
+const renderedTexts = async (directory: string, render?: (text: string) => string) => {
+  const skills = await Effect.runPromise(loadAuthoringSkills(directory, render));
+  const guide = await Effect.runPromise(loadWorkspaceGuide(directory, render));
+  const texts = new Map(skills.map((skill, index) => [skill.name, contents(skills)[index] ?? ""]));
+  for (const [path, text] of guide.files) texts.set(`workspace/${path}`, text);
+  return texts;
+};
+
+/*
+ * A step that lost its result may have entered a mark of the recorded write path, so the
+ * publication skill's row for an unfinished path asks for the read-back first and never for that
+ * step again.
+ */
+it("never tells the minter to run a write path's step that may have committed again", async () => {
+  const publication = (await renderedTexts("typescript/authoring")).get("publication") ?? "";
+  const row = publication
+    .split("\n")
+    .find((line) => line.includes("`write_path_unfinished`"))
+    ?.replace(/\s+/g, " ");
+  expect(row).toContain(
+    "Read back first where a receipt says so, which settles only marks a lost step entered; run only steps that never ran, or declare a revised path when the site skips a step or a step saves nothing; never redo one that finished or may have.",
+  );
+  expect(row).not.toMatch(/Run the steps `writePathMarks` names/);
+});
+
+it("gives the local host and a composing host the same shared guidance", async () => {
+  // A host that composes empty text into every section keeps only what is shared.
+  const root = await authoringCopy((_path, text) => text.replace(sectionMarker, ""));
+  try {
+    const hosts = [
+      await renderedTexts("typescript/authoring"),
+      await renderedTexts(root, (text) => {
+        if (text.includes("pomerado:")) throw new Error("Uncomposed section");
+        return text;
+      }),
+    ];
+    for (const texts of hosts)
+      expect(
+        [...sharedGuidance, ...formerSections].filter(
+          ([name, line]) => !(texts.get(name) ?? "").replace(/\s+/g, " ").includes(line),
+        ),
+      ).toStrictEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/*
+ * Text only the local host reads stays in host sections a composing host replaces: the core
+ * skill's closing summary of local execution and completion follows the shared paragraph on host
+ * incidents, and a host that composes empty text there keeps that paragraph only.
+ */
+it("keeps the local execution and completion summary in a host section", async () => {
+  const summary =
+    "## Standalone execution and completion Use the ordinary `defineOperation` API and existing Kernel-shaped browser calls above.";
+  const lines = [
+    summary,
+    "It offers no browser replacement or captured replay facility. An invalidated native executor ends this attempt; never use a new browser to repeat an uncertain effect.",
+    "Correct a refused binding by reading the current screen. A rejected credential needs caller correction; do not resubmit it.",
+  ];
+  const shared = "so never repeat it without the read-back above.";
+  const local = ((await renderedTexts("typescript/authoring")).get("core") ?? "").replace(/\s+/g, " ");
+  expect(lines.filter((line) => !local.includes(line))).toStrictEqual([]);
+  expect(local.indexOf(shared)).toBeGreaterThan(0);
+  expect(local.indexOf(summary)).toBeGreaterThan(local.indexOf(shared));
+  const root = await authoringCopy((_path, text) => text.replace(sectionMarker, ""));
+  try {
+    const composed = ((await renderedTexts(root)).get("core") ?? "").replace(/\s+/g, " ");
+    expect(composed).toContain(shared);
+    expect(composed).not.toContain("Standalone execution and completion");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// The shared tool list describes another host's command sandbox; the local host's own section
+// says which description holds here.
+it("tells the local minter its own exec_command rule replaces the shared one", async () => {
+  const guide = (await renderedTexts("typescript/authoring")).get("workspace/AGENTS.md") ?? "";
+  const text = guide.replace(/\s+/g, " ");
+  const shared = "`exec_command` is offline only";
+  const leadIn =
+    "## Standalone workspace and tools On this host, the tool rules below replace the tool list above where they differ.";
+  const local = "`exec_command` runs a local process over caller-owned files";
+  expect(text.indexOf(shared)).toBeGreaterThan(0);
+  expect(text.indexOf(leadIn)).toBeGreaterThan(text.indexOf(shared));
+  expect(text.indexOf(local)).toBeGreaterThan(text.indexOf(leadIn));
+});
+
+it("lists every installed skill in the local workspace README", async () => {
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const readme = (await renderedTexts("typescript/authoring")).get("workspace/README.md") ?? "";
+  const list = /Read the installed ([^.]+) skills as relevant\./u.exec(readme.replace(/\s+/g, " "));
+  const named = new Set((list?.[1] ?? "").split(/, | and /u));
+  expect(skills.map(({ name }) => name).filter((name) => !named.has(name))).toStrictEqual([]);
+});
+
+// A run's uncertain write status is the host's own word, so the shared sentences leave it to a
+// host section: the local host says `may_have_applied`, and a composing host says its own.
+it("names the local host's own status for a run's uncertain write", async () => {
+  const local = ((await renderedTexts("typescript/authoring")).get("writes") ?? "").replace(/\s+/g, " ");
+  expect(local).toContain(
+    "before reporting its marks, returns `may_have_applied` with any unconfirmed result",
+  );
+  expect(local).toContain("An `unverifiable` write reports `may_have_applied` too");
+  expect(local).not.toContain("possibly_completed");
+  const root = await authoringCopy((path, text) =>
+    path.endsWith("/writes/SKILL.md")
+      ? text.replace(sectionMarker, (marker: string, id: string) =>
+          id.endsWith("-status") ? "`OTHER-STATUS`" : marker,
+        )
+      : text,
+  );
+  try {
+    const composed = ((await renderedTexts(root)).get("writes") ?? "").replace(/\s+/g, " ");
+    expect(composed).toContain("returns `OTHER-STATUS` with any unconfirmed result");
+    expect(composed).toContain("An `unverifiable` write reports `OTHER-STATUS` too");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/*
+ * When a write's declared refusal completes a run is the host's own rule, so the writes skill's
+ * declared-refusal sentences and the publication review's refusal check are host sections. Their
+ * standalone text is the local host's rule, unchanged, and a composing host replaces each one.
+ */
+it("lets a host replace when a write's declared refusal completes the run", async () => {
+  const text = (texts: Map<string, string>, name: string) =>
+    (texts.get(name) ?? "").replace(/\s+/g, " ");
+  const local = await renderedTexts("typescript/authoring");
+  expect(text(local, "writes")).toContain(
+    'with those choices. Before any commit mark is entered, the run reports that it changed nothing, so throw a refusal before the mark. A write may instead declare its refusals in its output schema: a branch that requires `status` `"refused"` and a `reason` from a listed set of stable lowercase codes, such as `over_price_limit`, beside the values the caller needs, such as the total and the limit, with no other branch whose `status` could be `"refused"`. Prefer declaring each refusal as its own branch of the output\'s top-level union, and prefer a listed `status` on every other branch, such as `Schema.Literal("rated")`, so the host can tell a refusal from any other output. Returned before the first commit mark, or after only steps named in `write.settings`, a declared refusal completes the run with that output and reports the write not applied. A refusal returned in a shape the schema does not declare, or returned or thrown after a mark outside `write.settings`, reports a possible change. See `references/write-session.ts`',
+  );
+  expect(text(local, "publication")).toContain(
+    "never a login; - a write runs every check that can refuse, such as a limit on its total, before the mark of the commit it guards, and refuses with `InvalidInput`, or returns a refusal its output schema declares before its first mark, never in an undeclared output shape; - a composed write",
+  );
+  const replaced = new Set(["writes.declared-refusal", "publication.declared-refusal"]);
+  const root = await authoringCopy((_path, file) =>
+    file.replace(sectionMarker, (marker: string, id: string) =>
+      replaced.has(id) ? `HOST TEXT FOR ${id}` : marker,
+    ),
+  );
+  try {
+    const composed = await renderedTexts(root);
+    expect(text(composed, "writes")).toContain(
+      "with those choices. HOST TEXT FOR writes.declared-refusal See `references/write-session.ts`",
+    );
+    expect(text(composed, "writes")).not.toContain("Returned before the first commit mark");
+    expect(text(composed, "publication")).toContain(
+      "never a login; HOST TEXT FOR publication.declared-refusal - a composed write",
+    );
+    expect(text(composed, "publication")).not.toContain("never in an undeclared output shape");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// A read build becomes a write through `mint_update`; `request_input` takes no write upgrade.
+it("asks for no write upgrade through request_input anywhere in the shared text", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  expect(
+    [...texts].filter(([, text]) => /writeUpgrade|write upgrade/iu.test(text)).map(([name]) => name),
+  ).toStrictEqual([]);
+  expect((texts.get("workspace/AGENTS.md") ?? "").replace(/\s+/g, " ")).toContain(
+    "ask the caller with request_input what would change, then change the task to a write with mint_update",
+  );
+});
+
+/*
+ * The publication skill is one text for both hosts. The local builder reads the shared lines about
+ * the private fallback, which its preamble lists as a hosted feature, and about the login URL
+ * check and recorded confirm popups, which it now has too. The hosted-only checks (site metadata, the HTTP version, recorded requests,
+ * session tokens, protected results) stay in host sections it never reads. It saves every file
+ * under the four folders when Node could load one the operation's imports do not name.
+ */
+it("gives the local builder the shared publication text and no hosted-only check", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const publication = (texts.get("publication") ?? "").replace(/\s+/g, " ");
+  expect(publication).toContain(
+    "Never run the write again. After the last round the host publishes privately and flags it |",
+  );
+  expect(publication).toContain("- **Login URL.** The `loginUrl` you signed in from is kept");
+  expect(publication).toContain("`confirmation_unrecorded`, `confirm_action_unmatched`,");
+  expect(publication).toContain(
+    "`finish_build`'s metadata names the tool and describes it in the public definition Guardian reviews (`publication/definition.json`):",
+  );
+  expect(publication).toContain(
+    "module they import, or every file under those four folders when Node could load a saved file those imports do not name, or the workspace has a `package.json`.",
+  );
+  for (const hosted of [
+    "siteName",
+    "routes.json",
+    "tool-http.mjs",
+    "recorded-requests",
+    "session token",
+    "issuing response",
+    "integration",
+    "missing_protected_result",
+  ])
+    expect(publication).not.toContain(hosted);
+  expect(texts.get("core")?.replace(/\s+/g, " ")).toContain(
+    "during the run, and publication before the first `finish_build`.",
+  );
+});
+
+/*
+ * The testing skill's capture loading, saved HTTP and DOM fixtures and post-publication cases are
+ * another host's sections, so neither the local host nor a host that composes nothing reads them.
+ */
+it("keeps the testing skill's capture and saved-fixture paragraphs in host sections", async () => {
+  const root = await authoringCopy((_path, text) => text.replace(sectionMarker, ""));
+  try {
+    for (const texts of [await renderedTexts("typescript/authoring"), await renderedTexts(root)]) {
+      const testing = (texts.get("testing") ?? "").replace(/\s+/g, " ");
+      expect(testing).toContain(
+        "- pureFiles: parsers/calculation with ordinary files and meaningful assertions. - liveBrowser: authorized fresh observation",
+      );
+      for (const hosted of [
+        "retain_capture",
+        "loadCaptureFixture",
+        "network.ndjson",
+        "SavedCaptureEvidence",
+        "held-out",
+        "## Load existing capture evidence",
+      ])
+        expect(testing).not.toContain(hosted);
+      expect(testing.trimEnd().endsWith("silently call production from an offline test.")).toBe(
+        true,
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/*
+ * How to build, test and publish a read's HTTP version, and the pointers to the skill on it, are
+ * host sections in the shared skills and the workspace guide, so neither the local host nor a host
+ * that composes nothing reads them. The sentences around each one still read whole. The package
+ * ships no skill or reference for it.
+ */
+it("keeps the HTTP version passages in host sections", async () => {
+  const root = await authoringCopy((_path, text) => text.replace(sectionMarker, ""));
+  try {
+    for (const texts of [await renderedTexts("typescript/authoring"), await renderedTexts(root)]) {
+      const flat = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+      for (const [name, text] of texts)
+        for (const hosted of [
+          "http-mcp",
+          "HTTP version once",
+          "An HTTP version reads each input back",
+          "Check `src/tool-http.mjs` once",
+          "apply it there in `src/tool-http.mjs`",
+          "Test the HTTP version",
+          "Its HTTP version gets one offline replay",
+          "It does not cover the HTTP version",
+          "a batch on its HTTP version",
+        ])
+          expect(text.replace(/\s+/g, " "), name).not.toContain(hosted);
+      const kept: readonly (readonly [string, string])[] = [
+        ["core", "or designs further tests. That forbids running the write again"],
+        ["core", "or the site's own data request, to opening each record's page."],
+        ["search", "it never returns unfiltered results as filtered. When setting one control"],
+        ["testing", "builds no offline test suite. It still checks its composed script's read-back"],
+        ["testing", "second no-results case and no edge cases. Publication review reads"],
+        ["testing", "own controls\"). Either way, read the input back"],
+        ["testing", "count toward the same four. The example uses"],
+        ["writes", "run no live test of it. That rule is about running the write"],
+        ["workspace/AGENTS.md", "and your own probes. **Read back every input before returning.**"],
+        ["workspace/AGENTS.md", "the request the page sends for the rows, to driving such a filter"],
+        ["workspace/AGENTS.md", "runs them in parallel batches. Finish in this order"],
+        ["workspace/AGENTS.md", "offline test suites beyond it. It still checks its composed"],
+      ];
+      for (const [name, line] of kept) expect(flat(name), name).toContain(line);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+  const shipped = await readdir("typescript/authoring", { recursive: true });
+  expect(
+    shipped.filter((path) => /http-mcp|http-version|kernel-page-fetch/u.test(path)),
+  ).toStrictEqual([]);
+});
+
+it("leaves no heading, list or skill header of the local host's authoring empty", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const core = texts.get("core") ?? "";
+  const kernelScripts = core.slice(core.indexOf("## Kernel scripts"), core.indexOf("**The input"));
+  expect(kernelScripts.replace("## Kernel scripts", "").trim()).not.toBe("");
+  expect(texts.get("workspace/AGENTS.md")).toContain("Follow these stages in order:\n\n1. ");
+  expect(texts.get("writes")).toMatch(/^---\nname: writes\ndescription: \S/u);
+});
+
+/*
+ * The stale-session rule is one text for both hosts: the host signs in again by itself when a reset
+ * or a page load leaves the site signed out, and a step it cannot keep signed in fails with
+ * `session_not_kept`. The local host does both.
+ */
+it("gives both hosts the same stale-session rule", async () => {
+  const sentence =
+    "A sign-in that started and was never verified is the exception: that reset clears cookies and site storage. When the page is signed out after that reset, or after a full page load your source asks about with `ensureSignedIn`, the host signs in again by itself; do not call `authenticate` for it. When the host cannot keep the site signed in, the step fails with `session_not_kept`: report that cause instead of signing in again. That source must perform the flow from its input, never rely on a page an exploration left open.";
+  const local = (await renderedTexts("typescript/authoring")).get("core") ?? "";
+  expect(local.replace(/\s+/g, " ")).toContain(sentence);
+  const root = await authoringCopy((_path, text) => text.replace(sectionMarker, ""));
+  try {
+    const composed = (await renderedTexts(root)).get("core")?.replace(/\s+/g, " ") ?? "";
+    expect(composed).toContain(sentence);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Many sign-in forms enable their submit only once the fields hold input, and the host waits for
+// it. The minter records such a submit as it observes it, disabled or not.
+it("lets the minter record a sign-in submit the page has not enabled yet", async () => {
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const auth = contents(skills)[skills.findIndex((skill) => skill.name === "auth")] ?? "";
+  expect(auth.replace(/\s+/g, " ")).toContain(
+    "Record a field only after observing its unique visible enabled match in the intended frame and form, and a submit after observing its unique visible match there, even one the page enables only once the fields hold input.",
+  );
+  expect(auth).not.toContain("enabled submit");
+});
+
+// The email-link step asks the owner to paste the newest link the site emailed, so a request that
+// rules out pasting one prefers its own fallback over that step.
+it("tells the minter the email-link step asks the owner to paste the emailed link", async () => {
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const auth = (contents(skills)[skills.findIndex((skill) => skill.name === "auth")] ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(auth).toContain(
+    "After the identifier is submitted, the host asks the owner to approve a device, or to paste the newest link the site emailed. When the request rules out pasting a link or code, prefer its own fallback over the email-link step.",
+  );
+  expect(auth).not.toContain("protected confirmation");
+});
+
+// A local build asks for a username, email, phone or account number as text, which the terminal
+// shows, and records a verified sign-in's screens as a recipe that each run of the tool replays.
+it("tells the local minter how its sign-in values are asked, what it records and what a run does with it", async () => {
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const auth = (contents(skills)[skills.findIndex((skill) => skill.name === "auth")] ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(auth).toContain(
+    "The host obtains the needed value through the caller's input callback or the terminal, checks the original field/document/origin/focus binding and inserts privately. The terminal hides a password, code or other secret as it is typed, and shows a username, email, phone number or account number.",
+  );
+  expect(auth).toContain(
+    "No saved credential, seed or SMS automation is used. The host records the screens of a verified sign-in, without values, and publishes them with the tool; each run of the tool replays them, asking for the login and any code or answer only when the site needs it.",
+  );
+  expect(auth).not.toContain("masked terminal");
+  expect(auth).not.toContain("don't replay");
+  const guide = await Effect.runPromise(loadWorkspaceGuide("typescript/authoring"));
+  const instructions = guide.instructions.replace(/\s+/g, " ");
+  expect(instructions).toContain(
+    "The host collects credentials through the caller's input callback or the terminal, which hides a password, code or other secret and shows an identifier as it is typed, and inserts them through the guarded credential channel.",
+  );
+  expect(instructions).not.toContain("masked terminal");
+  // A verified sign-in fixes its login URL, so only a new sign-in from another URL changes it.
+  expect(instructions).toContain(
+    "The login URL of the build's verified sign-in is kept with the sign-in's screens, so it never holds a value of the account, such as its email. If `finish_build` refuses it with `login_url_contains_credential`, sign in again from a login URL without one: send each sign-in screen's `signInStep` with that `loginUrl`, then `signedIn`, and call `finish_build` again with the same `executionId`. A signed-in check alone does not change it.",
+  );
+});
+
+// A write committed values the page never showed matching the input; a page's own recent-search
+// save looked like an unintended write; a value the site keeps a few clicks away was called
+// invalid input.
+it("has the minter read back a write, accept recent-search saves and look before invalid input", async () => {
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const guide = await Effect.runPromise(loadWorkspaceGuide("typescript/authoring"));
+  const text = (name: string) =>
+    (contents(skills)[skills.findIndex((skill) => skill.name === name)] ?? "").replace(/\s+/g, " ");
+  expect(text("writes")).toContain(
+    "- Before committing, read back from the page what you are about to submit and check each value as the core skill's Confirm step says, against the option the tool picked when it picked one, or the site's version of a typed value it rewrote (below), in the session and on every branch of the composed script. When a structured value (\"Check the read-back\") does not match, pick or type it once more, and throw `InputNotApplied` if it still differs. Prefer running this check before the step's commit mark, so a mismatch stops the step before it sends anything. A free-text value the page rewrote is kept, as the next bullet says. Never read back a field filled with a secret handle.",
+  );
+  // A read-back against a piece the script cut from a picked option refuses a correct pick.
+  expect(text("writes")).toContain(
+    "Never read back a field filled with a secret handle. Prefer confirming a pick from the site's own selected state, or from a shorter display read as the whole-word start of the whole option, over comparing it with a piece the script cut from the option. - Read each typed value back",
+  );
+  expect(text("core")).toContain(
+    "Telemetry, analytics and bot-sensor POSTs are normal and need no change. So is an anonymous recent-search, prefill or search-state save the site fires when you submit a search.",
+  );
+  expect(guide.instructions.replace(/\s+/g, " ")).toContain(
+    "Do not infer invalid input from a timeout, missing observation, lost authentication, or failure of our automation. Not finding a value where you first looked is not that evidence. Before you call a value unavailable, check where the site would show it for the requested scope, such as the requested date's calendar or the results for the requested search. Settled evidence for the requested option, such as the site not listing it, is enough, and so is the site showing it sold out or unavailable for a write. A read that finds the requested option greyed out or sold out returns it as unavailable data with the page's alternatives instead",
+  );
+});
+
+// A tool that only copied pages was built as a write because the site marks each page it opens
+// as seen. Opening pages is reading, so the rule on what a read may do says so.
+it("keeps opening pages the site marks as visited or as progress part of a read", async () => {
+  const writes = ((await renderedTexts("typescript/authoring")).get("writes") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(writes).toContain(
+    "a task that needs that is a write build. Opening pages that the site then marks as visited or as progress, without submitting an answer or a form, is part of a read, unless the request asks to change that progress. Signed out, setting",
+  );
+});
+
+// A read that lists what a site's checkout offers was switched to a write when it opened the
+// checkout, though it chose, entered and saved nothing there. Every rule on what a read may do says
+// opening a checkout only to read it stays a read, and the requests its page sends with it.
+it("keeps opening a checkout only to read what it offers part of a read", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  const opening = "open a checkout only to read what it offers, choosing, entering and saving nothing";
+  expect(text("workspace/AGENTS.md")).toContain(
+    `A read build may fill in and submit a search, filter or query form to read results, and ${opening}, but may not fill in or advance a form that saves data on the site`,
+  );
+  expect(text("writes")).toContain(
+    `A read build may search, filter and query, and ${opening}, but may not fill in or advance a form that saves data on the site, save or submit anything;`,
+  );
+  expect(text("forms")).toContain(
+    "(core skill). So does opening a checkout only to read what it offers, choosing, entering and saving nothing. A signed-out quote",
+  );
+  expect(text("cart")).toContain(
+    `checks out a cart. A read tool may ${opening}. For a write,`,
+  );
+  expect(text("core")).toContain(
+    "such as adding an item to a cart, submitting a form or saving a preference. If you find one,",
+  );
+  expect(text("core")).toContain(
+    "not a saved preference (the input schema above). So is opening a checkout only to read what it offers, choosing, entering and saving nothing, with the requests its page sends.",
+  );
+});
+
+/*
+ * A site rewrote an address as it was typed, writing Parkway as PKWY, and the read-back refused a
+ * correct save. A write takes the site's version of a typed value, as it would a picked option,
+ * and notes in its output whether the rewrite only reformatted or changed what the caller gave,
+ * never refusing it.
+ */
+it("has a write take the site's rewrite of a typed value and note whether it changed the caller's", async () => {
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const text = (name: string) =>
+    (contents(skills)[skills.findIndex((skill) => skill.name === name)] ?? "").replace(/\s+/g, " ");
+  expect(text("writes")).toContain(
+    "- Read each typed value back once its field settles, before the step's commit. When the site rewrote it as it was typed or on leaving the field, such as an address it standardized, or offered exactly one suggestion for it that matches it cleanly (for an address, pickup or drop-off value, one the address matcher accepted), take the site's version, as you would a picked option: later read-backs, such as a review page, summary or confirmation, compare against it, and the output returns it for that field. Ask about any other lone suggestion as about a looser match (core skill). The one suggestion counts only for a free-text value the caller typed, such as an address or a name in a text box the site completes, never for a picker that selects a record, such as a person, assignee, customer, linked record, store or account, which keeps the reference rules in \"Check the read-back\" and the caller-input skill's. Add an optional output field `<input>_note`, such as `address_note`, that reports the rewrite with what the caller sent and what the site kept. Check it once with `sameText(shown, typed, { rewrite: true })`, which only decides what the note says: when it holds, the site only reformatted the value, and the note says so; when it fails, the site dropped or changed part of what the caller gave, and the note says it changed. The write goes on either way: never throw `InputNotApplied` for such a rewrite. A value cut short by the field's length limit, digits an input mask dropped, or a field that cleared is a failed fill, not a rewrite: fill it again in the field's format, or refuse as today. A value the site replaces only when a step saves follows the read-back before committing, above.",
+  );
+  expect(text("core")).toContain(
+    "With no match, throw its `pickRefusal`, an `InvalidInput` with `field` and `available`, the entries the site showed, even when the site offered only one.",
+  );
+  expect(text("core")).toContain(
+    "`wanted` being the option the tool picked from the site's list when it picked one, the site's version of a value a write typed and the site rewrote (writes skill), and the caller's value otherwise. It ignores case, accents, spacing, apostrophes, periods, commas and hyphens between letters, reads a space, hyphen, slash or parentheses between digits as one separator while the groups still count, so 29 59 matches 29-59 but never 2959 or 2 959, and accepts a word the page shortened, such as St for Saint.",
+  );
+  expect(text("caller-input")).toContain(
+    "or a value a write typed that the site rewrote before any save, kept and reported as the writes skill says.",
+  );
+  // The publication review and the minter's publication skill excuse the note in the same words.
+  const note =
+    "A write's `<input>_note` reporting a value the site rewrote as it was typed, on leaving the field, or through its one suggestion is not unapplied input; the tool read the site's version back and returns it.";
+  expect(publicationOutputPolicy).toContain(note);
+  expect(text("publication")).toContain(note);
+});
+
+/*
+ * A tool took the site's first suggestion for a pickup place the caller gave, as the equal-match
+ * rules let each tool decide. Those rules, a read's looser match and a write's lone suggestion
+ * leave out an address, pickup or drop-off value, which only the core skill's address helpers
+ * choose, and the picker and session-location rules send it to them.
+ */
+it("never takes the first or a looser match for an address, pickup or drop-off value", async () => {
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const text = (name: string) =>
+    (contents(skills)[skills.findIndex((skill) => skill.name === name)] ?? "").replace(/\s+/g, " ");
+  expect(text("core")).toContain(
+    "or the site's first result that shares a word with the value, is picked with `loose: true`, except for an address, pickup or drop-off value (below): return the option it used",
+  );
+  expect(text("core")).toContain(
+    "follow `pickValue`'s rule, except for an address, pickup or drop-off value (below): a read takes the best match at any rank",
+  );
+  expect(text("core")).toContain(
+    "Resolve a typed address, pickup or drop-off value through the site's suggestions in two calls",
+  );
+  expect(text("core")).toContain(
+    "With several, except for an address, pickup or drop-off value, which only the address helpers below choose, list those matches as the site labels them for the caller to choose one, each selecting exactly one, with a declared choice question (.agents/caller-input/SKILL.md) or `pickRefusal`, which lists them as `available`; a read may instead take the first in the site's own order",
+  );
+  expect(text("caller-input")).toContain(
+    "or a read's looser match, returning the option it used, but never for an address, pickup or drop-off value (core skill)",
+  );
+  expect(text("caller-input")).toContain(
+    "when the tool asks rather than refusing with them or, in a read, rather than taking the first in the site's order; no tool takes the first for an address, pickup or drop-off value (core skill).",
+  );
+  expect(text("publication")).toContain(
+    "a free-text place, name or venue, other than an address, pickup or drop-off value, that matches several of the site's options equally",
+  );
+  expect(text("publication")).toContain(
+    "goes through `pickValue` or `pickValues`, an address, pickup or drop-off value through the core skill's address helpers (\"Own address match\"),",
+  );
+  expect(text("forms")).toContain(
+    "In a read that takes the first of options that tie instead (never for an address, pickup or drop-off value, core skill), pass `tie: \"first\"`",
+  );
+  expect(text("writes")).toContain(
+    "with `pickValue`, or the core skill's address helpers for an address, pickup or drop-off value, and the site's own confirm control in one step.",
+  );
+  expect(text("writes")).toContain(
+    "offered exactly one suggestion for it that matches it cleanly (for an address, pickup or drop-off value, one the address matcher accepted),",
+  );
+});
+
+/*
+ * A search whose spelling the site fixed returned the site's rows for the fixed query as
+ * candidates, since the tool ranked them against the caller's text alone. A site that drops words
+ * from the query is left out, as the shorter query would match rows the caller did not ask for.
+ */
+it("has a search rank its results against the query the site applied as well as the caller's", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  expect((texts.get("search") ?? "").replace(/\s+/g, " ")).toContain(
+    "with that query as `applied_query` and a `query_corrected` boolean; when the site only fixed its spelling, a tool that ranks the results ranks them against that query as well as the caller's.",
+  );
+});
+
+/*
+ * A read's search step waited only for the site's results, so a value the site did not recognise
+ * timed out instead of returning the site's own no-match answer. Both hosts read the line once,
+ * right after the core skill's bullet on waiting for every answer a step can give.
+ */
+it("has a search step wait for the site's results or its own no-match state", async () => {
+  const line =
+    "- For a search step, wait for either the site's results or its own no-match state, and return the site's no-match answer with its message rather than waiting on results that may never appear. When the search looks up something in the signed-in account, check the account's own list before returning a no-match. Prefer refusing a typed value on that no-match state, quoting it, over an empty suggestion list read before the site answered, which is still loading. Prefer refusing a requested date only on what the site's own calendar shows for that day once its month has loaded, such as a greyed-out, disabled or missing day, quoting it, over a calendar read before it filled.";
+  const root = await authoringCopy((_path, text) => text.replace(sectionMarker, ""));
+  try {
+    const hosts = [
+      await renderedTexts("typescript/authoring"),
+      await renderedTexts(root, (text) => {
+        if (text.includes("pomerado:")) throw new Error("Uncomposed section");
+        return text;
+      }),
+    ];
+    for (const texts of hosts) {
+      const core = (texts.get("core") ?? "").replace(/\s+/g, " ");
+      expect(core.split(line)).toHaveLength(2);
+      expect(core).toContain(`paste \`waitCode\` and call it. ${line} - Wait for a change`);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/*
+ * A repair of a purchase tool built before `order` existed fixed something else and kept its final
+ * confirm with no items or total. The writes skill, which every write build and repair reads, has
+ * the last choice or confirm before a paying commit, once its total shows, pass `order`, and a
+ * changed script gain one. A tool switched the account's credits off after the caller's yes, so
+ * the order charged more than that confirm showed: the skill asks it right before the commit.
+ */
+it("has a write's last question before a commit that pays pass order, in any change too, right before that commit", async () => {
+  const writes = ((await renderedTexts("typescript/authoring")).get("writes") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(writes).toContain(
+    "public schema (core's input schema rules). Only the last choice or confirm asked before a commit that buys or pays, once the page shows that commit's items and total, passes `order` (the caller-input skill). When you change a script whose last such question passes none, add it, whatever the change is for. Ask it right before that commit, once every step in `write.settings` and every other step that can change the items or total has run. Fill `order` as the checkout shows it,",
+  );
+});
+
+/*
+ * A checkout's final confirm folded each line's quantity into its name, passed the line total as
+ * the price each, and listed its fees and tip as items. The writes and caller-input skills name
+ * the order's own fields for those, and the cart skill suggests the same parts for a checkout's
+ * output, apart from the confirm's fixed fields. A confirm also left out a credit the checkout
+ * applied, so its lines added up to more than its total: the writes skill lists every line, credits
+ * in the discount, and makes the total what the caller will be charged.
+ */
+it("has a purchase confirm's order and a checkout's output give lines, fees and tip their own fields", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("writes")).toContain(
+    "Fill `order` as the checkout shows it, every charge and credit line included: each item's real quantity, its `unit` when sold by weight or measure, and its price each, its line total or both; fees and a tip go in their own fields, and every discount, credit and promotion, summed, in `discount`. When an item's measure is in a unit `unit` does not list, give it quantity 1 and its line total, with the measure as the checkout shows it in its name. `total` is what the commit will charge the caller, and the lines add up to it.",
+  );
+  expect(text("caller-input")).toContain(
+    "its `items` (each `name`, `quantity`, `unit` for an item sold by weight or measure, and `price` each, `lineTotal` or both), `fees` (each `name` and `amount`), `discount`, `shipping`, `tax`, `tip` and `total`",
+  );
+  expect(text("cart")).toContain(
+    "Prefer returning each line bought with its quantity, its unit when the site sells it by weight or measure, its price each and its line total (the core skill's output fields), and each fee as its own entry, by its name on the site and its amount, with the tip and any discount in their own fields. Return each credit, gift card balance or promotion applied as its own entry the same way, with the total before them and the amount charged after them. This output is a suggestion, separate from the `order` a purchase's final confirm passes (the caller-input skill), which has its own fixed fields.",
+  );
+});
+
+/*
+ * A cart tool given an item ID found the card by the item's name. On a menu where the same name
+ * appears under several IDs, it opened a copy with another ID, and its ID check stopped the add.
+ * The cart skill has the tool open each card with that name until one proves the ID, and refuse
+ * before the add when each shows another ID.
+ */
+it("has a cart tool find an item by its ID among cards that show only names", async () => {
+  const cart = ((await renderedTexts("typescript/authoring")).get("cart") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(cart).toContain(
+    "Where the page carries no item ID, open each card with the requested name in turn and keep the one whose own details prove the requested ID; when each card's details show another ID, refuse with `InvalidInput` before the add's commit mark, naming those IDs.",
+  );
+});
+
+/*
+ * An add-to-cart tool waited for the product page's add control. With the product already in
+ * the cart, the page showed that line's quantity control in its place, and the add timed out.
+ * The cart skill has the tool wait for either control and bring the line to the expected
+ * quantity with the one the page shows.
+ */
+it("has a cart tool add through the line's own quantity control when the product is in the cart", async () => {
+  const cart = ((await renderedTexts("typescript/authoring")).get("cart") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(cart).toContain(
+    "A product already in the cart can show that line's quantity control in place of its add control, so wait for either with `waitForOutcome` (the core skill), not for the add control alone.",
+  );
+  expect(cart).toContain(
+    "When the tool's inputs cover that change, as its quantity does for a line already in the cart (Quantity, above), continue, bringing a line whose quantity control shows in place of its add control to the earlier quantity plus the input, or to the input, with that control under the add's commit mark;",
+  );
+});
+
+/*
+ * Write tools proven only at a quantity of one broke at two: one found its quantity control by one
+ * layout, and one read a checkout total by a label whose text carried the item count. Another read
+ * a checkout's amounts by parsing each summary row's whole text. The writes skill finds the control
+ * by its role and label, and the core skill reads each amount from its own element, by its role.
+ */
+it("has a write find its quantity control by role and a count-labelled total by role", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("writes")).toContain(
+    "each unit committed on its own is one. - Find a quantity control by its role and label, not by one layout.",
+  );
+  expect(text("core")).toContain(
+    "and its description says when it is null. - A total's label can change with the item count, so read each amount from its own element, found by its role, not from its label's exact text or the whole row's text.",
+  );
+});
+
+/*
+ * Cart tools given a product the site had no page for waited on the product page for an add
+ * control, and timed out on the site's not-found page. The cart skill has every wait on the
+ * product page name that page and refuse with the site's words.
+ */
+it("has a cart tool refuse a product the site has no page for", async () => {
+  const cart = ((await renderedTexts("typescript/authoring")).get("cart") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(cart).toContain(
+    "A product identifier the site has no page for opens its not-found page or a search: name that page among the answers of every wait on the product page, and refuse with `InvalidInput` and the site's words, `field` that input, before any commit mark (the core skill).",
+  );
+});
+
+/*
+ * Cart and checkout tools went to repair on cases a skill line would have covered: a page state a
+ * sibling tool on the same site already handled, a page-state check that ran before the caller's
+ * own over-limit refusal or failed on a preselected option neither the tool nor the caller set, a
+ * price limit refused because tax, fees or shipping show only after the purchase click, a
+ * "standard" delivery matched by a site-internal option ID, a refusal
+ * whose choices the field could not take or that left the caller's named options out, and a step
+ * script that pasted a shared code block twice and could not compile.
+ */
+it("has cart tools carry over sibling handling, refuse the caller's input first and list choices the caller can send", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  for (const line of [
+    "When the site has other cart tools (the core skill, `reference/site-tools.json`), prefer carrying over their handling of the page states this tool shares with them.",
+    "Run each refusal of the caller's own input as soon as the page shows what it needs, before any check of the page's state that fails the run.",
+    "Check only the options the tool sets or the caller asked for; read any other preselected option, except a membership, subscription, trial or safety default the tool turns off, as page state and name it in the confirm, rather than failing.",
+    "Check the caller's limit against the amount the order charges after credits, as the page shows it, before the purchase click. When tax, fees or shipping aren't shown until after it, check the limit against what is shown, name in the confirm what isn't included yet, and don't refuse for it.",
+    "Where the build runs test cases (testing skill), prefer including an item already in the cart, an item the site shows as unavailable, an item shown at a discounted price and an item the site's search shows twice, and, for a checkout, a cart under the store's minimum and a limit below the total. These are suggestions: a build that can't find such a case on the site goes on without it.",
+    "and return the state the site shows, in its own words, as the refusal for the item,",
+    'A delivery speed left unset, or asked for as "standard", takes the free option the page offers that arrives soonest, for each shipment, in place of the tier the site presents as standard; with no free option, ask the caller which to use, showing each fee.',
+  ]) {
+    expect(text("cart")).toContain(line);
+  }
+  expect(text("caller-input")).toContain(
+    "`available` lists only values the caller could send back in that field, and a range goes in the message. When a refusal lists choices, list the site's standalone named options before entries from a broader list or picker.",
+  );
+  expect(text("core")).toContain(
+    "paste it once at the top of the call's code, and each other shared code block once too, even in code joined from several parts,",
+  );
+});
+
+/*
+ * An accounting app's invoice list already showed the sent invoice, and the minter kept reading
+ * other pages for minutes, some of them refused for not proving the record or for reading without
+ * bound. The first bounded read-back that matches confirms the write, and nothing from before the
+ * write, such as a list that has not reloaded, can match.
+ */
+it("has a write confirm from its first matching read-back, never from state before the write", async () => {
+  const writes = ((await renderedTexts("typescript/authoring")).get("writes") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(writes).toContain(
+    "- When a read-back is needed, the first one that matches confirms the write; stop there. It matches when it shows the written record after the write, found by something the write produced or entered (its number, its own reference or the values entered). Compare every field the caller asked for that the view shows (the read before the commit already checked what you entered), and list each one that differs in `saved_differences` (\"Check the read-back\"). Sites reformat what they save, such as line breaks, spaces and dates in the viewer's format, so compare text after the commit with `sameText`, as before it (the core skill's Confirm step). Prefer `readBackMatches` for a number the caller gave, such as a measurement, an amount or a quantity, since sites save numbers in their own format, such as 1,50 for 1.5. Compare a chosen option's value only where the view shows that value; otherwise compare the label it shows. When the write changed state that already existed, the same read is also the after read of the before-and-after comparison, which runs after `verified()` (\"Check the read-back\"). Write each read-back step to compare the requested fields in its own code and call `verified()` once it finds the record, so the first one that matches is the confirming step. Read one confirmation, list or detail view: find the record there by that identity, never by its position, such as the first or newest row, and prefer finding each value in it by a stable id, its column header or a `data-` attribute over its cell's position. Read only that record, and the view's other rows only where the before-and-after check or another skill, such as the cart skill, compares them. Read another page, in that same step before `verified()`, only for a field the view did not show and the tool's output promises.",
+  );
+  // Entered values find a record but never prove it new.
+  expect(writes).toContain(
+    "- State from before the write never matches. Require something only the finished write can show: the number or reference it produced, or a value it changed from what you read before it, such as a status that now reads Sent or a row that was not there. A list still showing the row from before the write, or a table that has not reloaded yet, neither confirms the write nor shows that it did not happen. Values you entered find the record but never prove it new. When they are all a create's read-back can match, read that list before the write too, in the session and the composed script, note the rows that already match (their count or ids), and count only a new one: a row whose id you had not seen, or the one match where there was none. When two rows match after the write and no noted id shows which one is new, values alone do not confirm it.",
+  );
+  // The rules on commit marks and uncertain outcomes stay as they were.
+  expect(writes).toContain(
+    "- Place a commit mark only on the step that sends the change to the site, such as a submit, save or confirm control, or a control whose handler sends the caller's change to the site.",
+  );
+  expect(writes).toContain(
+    "- Never repeat a step blindly. If an `act` step fails after the page sent a state-changing request or opened a socket, after it entered a commit mark, or without returning a result at all (its page was lost), the write may already be committed;",
+  );
+  // The reference the skill points to confirms from its own commit response.
+  expect(
+    (await readFile("typescript/authoring/examples/write-readback.ts", "utf8")).replace(/\s+/g, " "),
+  ).toContain("// The 201 with its Location confirmed the write. Record it now, with no further call.");
+});
+
+/*
+ * A write that issued a document confirmed it by reading it back, then found that the site sends
+ * one of the two requested files by email only and offers no way to fetch it. With every
+ * requested output required and blocked as the only ending for one the site lacks, the build
+ * ended with no tool although its one real write was done. After a verified write, it asks the
+ * caller once whether to publish with that output null and a reason, and never fills it in.
+ * Another write saved a record whose request listed an optional input the site's form has no
+ * field for, and ended the same way; the same ask covers one such input, after the read-back.
+ */
+it("has a write ask once to publish without an output or optional input the site does not offer, after its verified write", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  expect((texts.get("writes") ?? "").replace(/\s+/g, " ")).toContain(
+    "In a write build, after a verified write, if the site does not offer one output the request asks for, or has no field for one input the request marks optional and the input the write session ran leaves unset, and lacks nothing else the request names, prefer asking the caller once with `request_input` whether to publish the tool with that output null and a reason field, or without that input and with the tool's description saying the site has no field for it, rather than ending blocked; never invent the value, and prefer finishing the write's read-back before you ask, so Guardian sees the verified write when it reviews the question.",
+  );
+  // The blocked ending for a capability the site lacks points to that ask first.
+  const guide = (texts.get("workspace/AGENTS.md") ?? "").replace(/\s+/g, " ");
+  expect(guide).toContain(
+    "never invent a value or substitute a different field. After a verified write, when the site does not offer one output the request asks for, or has no field for one input the request marks optional and the input the write session ran leaves unset, the writes skill's ask whether to publish without it comes first.",
+  );
+  // So does the rule that never offers to leave out an input or output the request names.
+  expect(guide).toContain(
+    "A field, input or output the request itself names is never such a capability: support it, or end with `report_blocked` saying why the site cannot; never offer to leave it out, except one output the site does not offer, or one input the request marks optional, the input the write session ran leaves unset, and the site has no field for, after a verified write, where the writes skill's ask whether to publish without it comes first.",
+  );
+});
+
+/*
+ * A write marked opening a form and typing an address as commits, then waited only for the
+ * address suggestions. For an address outside the area the site serves, the site showed a notice
+ * instead, so the run timed out with two marks entered and reported a possible change when
+ * nothing had been sent. Marks go only on steps that send, and a wait names every answer.
+ */
+it("has a write mark only the steps that send and wait for every answer the site can give", async () => {
+  const writes = ((await renderedTexts("typescript/authoring")).get("writes") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  // A lookup, suggestion, validation or analytics call from a control's handler, such as an
+  // address autocomplete, sends no change, so it is never a commit. Nor is a click that only opens
+  // a checkout or review page: a run that fails there placed nothing.
+  expect(writes).toContain(
+    "- Place a commit mark only on the step that sends the change to the site, such as a submit, save or confirm control, or a control whose handler sends the caller's change to the site. Opening a form and typing into its fields change only the page's own state, so leave them unmarked unless the site's requests show they save the caller's change, such as an autosave; a lookup, suggestion, validation or analytics request saves nothing. A click that only opens a checkout or review page is no commit unless that click can itself complete the purchase. Place the first commit mark at the first step that saves on the site.",
+  );
+  expect(writes).toContain(
+    "or a control whose handler sends the caller's change to the site. Opening a form and typing into its fields change only the page's own state, so leave them unmarked unless the site's requests show they save the caller's change, such as an autosave; a lookup, suggestion, validation or analytics request saves nothing. A click that only opens a checkout or review page is no commit unless that click can itself complete the purchase. Mark every such step, including autosaves,",
+  );
+  expect(writes).toContain(
+    "- Mark the commit at the step that submits the booking or order; a hold that expires on its own, such as a reserved table or a cart timer, is not the commit.",
+  );
+  // The wait is its own rule, and a field error it reads on the caller's value is the caller's
+  // input error.
+  expect(writes).toContain(
+    "the next step uses. - When a step waits for the site's answer, wait for every answer the site can give, such as results, a no-results message or an out-of-area notice, rather than waiting for results alone. A message about a value the caller gave, such as a field error, is the caller's input error: throw `InvalidInput` naming the field, with the options the site offers as `available` when it lists them.",
+  );
+  // The narrower click-only rule it replaces is gone, so the two never disagree.
+  expect(writes).not.toContain("Mark only the step whose click saves or submits.");
+  expect(writes).not.toContain("Opening or filling an unsaved form is not a commit step.");
+  // These rules are hard rules, never a preference.
+  expect(writes).not.toContain("Prefer placing the first commit mark");
+  expect(writes).not.toContain("Prefer marking the commit");
+  expect(writes).not.toContain("a control whose handler calls the site");
+  expect(writes).not.toContain("return the site's refusal with the caller's options");
+});
+
+/*
+ * A write saved over several pages refused the site's own code for an option on a later page,
+ * which showed only labels, after earlier pages had saved, so a value problem became an outcome
+ * the caller could not know. The site's option values and labels could be read before the first
+ * save, from the form definitions an earlier page loaded. A cart write likewise saved a delivery
+ * address, then refused as ambiguous an item the page listed in two places, so it looks up every
+ * named item first and counts matches by the site's own item id.
+ */
+it("has a write check caller values against the site's own option lists before its first save", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("writes")).toContain(
+    "- Before the first commit mark, prefer looking up every existing entry the caller names, each item and option included, with read-only steps, in the session and on every run of the composed script. On a write saved across several pages, when the site's own option lists for a later page can be read before the first save and do not depend on what an earlier page saves, such as the form definitions or option data an earlier page loads, prefer reading them too and checking every caller value for those fields against them. Match each value by the site's option value as well as its label (forms skill), and count matching items by the site's own item ID where the page shows one (core skill). Refuse with `InvalidInput` and `available` before anything is saved when a value matches nothing. A refusal after an earlier save leaves a half-made record and an outcome the caller can't know.",
+  );
+  // A check that can only run after an earlier save keeps its honest possible change.
+  expect(text("writes")).toContain(
+    "A check that can only run after an earlier marked step, such as a total that shows only once a saved address step has run, runs before the later step's mark;",
+  );
+  // It sits after the refusal rule and its exceptions, so that rule's "those checks" still names
+  // the checks before it.
+  expect(text("writes")).toContain(
+    "then throw `InvalidInput` that names the field by its label, and don't click again. - Before the first commit mark, prefer looking up every existing entry the caller names,",
+  );
+  expect(text("forms")).toContain(
+    "Choose the option that matches the input value, by the option's value or its observed label pattern, and read back that the field took it. When the control shows only labels, prefer matching against the site's own table of option values and labels, such as the form definitions or option data the page or an earlier page loads, over the visible words alone, so an input holding the site's code for an option picks that option.",
+  );
+});
+
+/*
+ * A write whose own commit request came back 2xx or 3xx, with no error in its body or on the page
+ * after it, went through, so the minter confirms it in the commit call instead of opening another
+ * page to prove it. It reads the site back only when that request cannot settle the write.
+ */
+it("has a write confirm from its own commit request, and read back only when that cannot settle it", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("writes")).toContain(
+    '- Prefer confirming the write from its commit request. Keep the click on the final commit control, such as Save, Send, Submit, Book or Pay, in its own step, except a pay press after the host\'s card fill, which goes in the fill\'s step (caller-input skill). In the same call as that click, wait for the site\'s response to the request it sends, matched by the method and path the session saw carry the commit on the site, and by its body where the body shows the caller\'s values, as `references/write-readback.ts` does: a `{ response }` answer of `waitForOutcomeResult`, beside every way the page can answer, listing the site\'s error or validation message tied to that commit (`{ invalid: form }`) first; a notice not tied to it isn\'t an error and doesn\'t decide the outcome. The write went through when that response is 2xx or 3xx, a body the call can read shows no error, and the page shows no such error or validation message after it. A 201 whose Location names the new record went through as soon as it arrives, with no wait for the page. A 200 whose body reports an error, as GraphQL can, did not go through. A 202, or a 2xx whose body says the work is queued, went through too; return that in the output as a status in the core notation, such as `queued`, with the site\'s own word in a `status_label` field. Then read what the output promises from that response or from the page the commit left, match it to the caller\'s values, and call `verified()` with no argument just before returning, also when the page shows no confirmation, since that response already confirms the write. Declare `write: { confirmation: "readback" }`. Prefer not opening another page, such as a list, a history or an account screen, only to prove the write: a commit that went through, with the new record\'s id, already proves it. Return the tool\'s whole output from the step that confirms the write, read from the commit\'s response or the page it left: the caller or the site may cancel, refund or delete the record soon after, and a later read-back then shows less. In the same call as the click, read a success message that disappears on its own. When a commit step returned without calling `verified()` and its `stateChangingRequests` list the commit request with a 2xx or 3xx status, prefer confirming it in the next step from that response, with no error in its body or on the page as it stands, over waiting for a message that may be gone. Make no execute call after `verified()`: a later call reopens the effect. After the confirming step, further `act` steps are refused.',
+  );
+  // Every case the request cannot settle keeps a read-back.
+  expect(text("writes")).toContain(
+    "- Read the site's own proof instead only when the commit request can't confirm the write: no such request went out; it failed, got no answer or returned an error status; its body shows an error, or can't be read on an endpoint that reports errors with a 200, such as GraphQL or a batch call; the page shows an error; the commit went over a websocket or a GET link; or a later stage the site can still refuse, such as sending what an earlier click saved, sent no request of its own. Then prefer the confirmation the page shows after the click: an order, booking or reference number, or a success message or toast that appears after the click with no error on the page. Open the saved state, such as the orders page, the booking list or the updated profile, only when the page shows no confirmation. Match it to the caller's values, return the number or record in the output, and call `verified()` as above. A 200 from any other request is not a confirmation.",
+  );
+  expect(text("writes")).toContain(
+    "Before any further write, run an `act` step that only reads the page, or the account only when the page can't tell. When `stateChangingRequests` shows the failed step's commit request went through, with a body you can read showing no error, that step starts from the page as it stands: check it for an error or validation message, read what the output needs, and call `verified()` there.",
+  );
+  expect(text("writes")).not.toContain("a 200 response is not a confirmation");
+  expect(text("forms")).toContain(
+    "Prefer confirming from the commit request the final click sends, checked as the writes skill says, and otherwise from the confirmation the page shows after the click, such as a reference number, a success message or a toast, never from another request's 200.",
+  );
+  expect(text("forms")).toContain(
+    "Never call it for a status code without the page's error check (a 201 whose Location names the new record needs none), or a missing confirmation",
+  );
+  // The request list carries each request's response status for that check.
+  expect(text("core")).toContain(
+    "Each entry also lists its requests' final response `statuses` in order, and `unanswered` counts any with no answer when the step ended.",
+  );
+  expect(text("core")).toContain(
+    "For a write session, the list shows the commit your step caused and any autosave, with the status the site answered: a 2xx or 3xx on the commit's route, with no error after it, is what the writes skill confirms from. A 200 whose body reports an error, as GraphQL can, did not go through.",
+  );
+});
+
+/*
+ * A purchase whose order request answered 200 with a body nobody could read, on a page that
+ * showed no outcome, went first to the account's order history. An unclear write reads the page
+ * it landed on first and the account only when the page can't tell, and only a commit reply it
+ * can read counts as having gone through.
+ */
+it("reads an unclear write back from the page first, and the account only when the page can't tell", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const writes = (texts.get("writes") ?? "").replace(/\s+/g, " ");
+  expect(writes).toContain(
+    "Before any further write, run an `act` step that only reads the page, or the account only when the page can't tell.",
+  );
+  expect(writes).toContain(
+    "When `stateChangingRequests` shows the failed step's commit request went through, with a body you can read showing no error, that step starts from the page as it stands",
+  );
+  expect(writes).not.toContain("reads the page or the account");
+});
+
+/*
+ * A write's own status and body checks for its commit response missed a case each time, such as
+ * a 3xx it rejected or a success field holding an error word, and each fix opened another. The
+ * writes skill and its reference confirm the final commit through the runtime's one check.
+ */
+it("points a write's commit confirmation at confirmCommit", async () => {
+  const writes = ((await renderedTexts("typescript/authoring")).get("writes") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(writes).toContain(
+    "- Prefer confirming the final commit with `confirmCommit(answer, page)`: import `confirmCommitCode` from `pomerado/runtime`, paste it after `waitCode` in the commit call, once the form is filled and just before the click's wait, and pass it the `{ response }` answer of that click's `waitForOutcomeResult` and the page. It applies the commit-response and page-error rules above in one place, so prefer it over writing your own status and body checks, and call `verified()` only when it reports done.",
+  );
+  const reference = await readFile("typescript/authoring/examples/write-readback.ts", "utf8");
+  expect(reference).toContain("${confirmCommitCode}");
+  expect(reference).toContain("await confirmCommit(answer, page)");
+  // Pasted after the fills, so what the fills draw is noted, and before the click's wait.
+  const paste = reference.indexOf("${confirmCommitCode}");
+  expect(paste).toBeGreaterThan(reference.lastIndexOf(".fill("));
+  expect(paste).toBeLessThan(reference.indexOf("await waitForOutcomeResult("));
+});
+
+// A write that passed the page's headings to `verified` lost its receipt. With no argument there
+// is nothing to get wrong, so no skill or reference teaches the argument form any more.
+it("teaches every write to call verified() with no argument and declare a read-back", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const examples = await readdir("typescript/authoring/examples");
+  for (const name of examples)
+    texts.set(name, await readFile(join("typescript/authoring/examples", name), "utf8"));
+  expect(
+    [...texts].filter(([, text]) => /verified\(\s*\{|confirmation: "message"/u.test(text)),
+  ).toStrictEqual([]);
+  expect(placeOrder.write).toEqual({ confirmation: "readback", commits: ["place-order"] });
+  expect(bookSeat.write).toEqual({ confirmation: "readback", commits: ["book-seat"] });
+});
+
+/*
+ * A form saved over several pages: the first save of one page kept the site's own value for a
+ * number the caller gave, the next page did not show it, and the final commit went out with the
+ * site's value. A second save of that page keeps the caller's value. The write reads back each
+ * saved value the site shows before its final commit, saves the page once more when one differs
+ * and saving it again updates the same record, and stops when it still differs. A value the tool
+ * picked from the site's list is compared as the label it picked: a caller's CA picked as
+ * California reads back as California, which readBackMatches never confirms for CA.
+ */
+it("has a write read back each saved caller value before its final commit, and save a page again once", async () => {
+  const writes = ((await renderedTexts("typescript/authoring")).get("writes") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(writes).toContain(
+    "- On a form saved over several pages, before the final commit, read back what the site saved for the caller's values, from a summary, a review page or each saved page, in the session and in the composed script. Compare each value the site shows with `readBackMatches(shown, wanted)` from `pomerado/runtime`, against the option the tool picked when it picked one, or the site's version of a typed value it rewrote (above): `wanted` is that option's label or that version, and the caller's value otherwise. It accepts the same value in another format or word order, such as 1,50 for 1.5, and every number must be the caller's, the same numbers in the same order. When the site kept a different structured value, save that page again once with the same entries and read it back again, but only when saving it again updates the same record or page, never when the save adds an item, such as a cart line or a row. Prefer `saveAndReadBack` from `pomerado/runtime` for such a page's save, with the free-text fields in `freeText`: it does both and returns the values that still differ. When a structured value still differs, or a page whose save adds an item kept a different structured value, stop before the final commit's mark and throw `InputNotApplied` with its `field`, `requested` and `applied`. Prefer keeping a free-text value the site saved differently: later read-backs compare against it, and the output lists it in `saved_differences` (\"Check the read-back\").",
+  );
+  expect(readBackMatches("California", "California")).toBe(true);
+  expect(readBackMatches("California", "CA")).toBe(false);
+  expect(readBackMatches("Yes", "true")).toBe(false);
+});
+
+/*
+ * The read-back after a commit decides whether the tool calls verified(). It compares with
+ * sameText, which refuses a different value that holds the wanted one, such as Not paid for Paid.
+ * readBackMatches, for a page saved before the final commit, accepts it.
+ */
+it("has a write compare its read-back after the commit with sameText, which refuses Not paid for Paid", async () => {
+  const writes = ((await renderedTexts("typescript/authoring")).get("writes") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(writes).toContain(
+    "so compare text after the commit with `sameText`, as before it (the core skill's Confirm step).",
+  );
+  expect(writes).not.toContain("compare text after the commit with `readBackMatches`");
+  for (const [shown, wanted] of [
+    ["Not paid", "Paid"],
+    ["Premium Economy", "Economy"],
+    ["West Virginia", "Virginia"],
+    ["Jane Mary Doe", "Jane Doe"],
+  ] as const) {
+    expect(sameText(shown, wanted), `${shown} | ${wanted}`).toBe(false);
+    expect(readBackMatches(shown, wanted), `${shown} | ${wanted}`).toBe(true);
+  }
+});
+
+// A click that saved nothing but flagged a field no question may ask ends as the caller's refusal,
+// with the step unsent, never a second click.
+it("has a write refuse a field no site-field question may ask once its click saved nothing", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("writes")).toContain(
+    "When `blockingRequiredFields(form, before, { unaskable: true })` returns `{ unaskable: true }` after the step's first click, the click saved nothing but a field it flagged is one no site-field question may ask, such as a card or bank field: call `notCommitted` for the step, then throw `InvalidInput` that names the field by its label, and don't click again.",
+  );
+});
+
+// The click's proof puts its step back before the site-field question, so a run that ends on the
+// question reports nothing sent.
+it("has a write put its step back before asking a field its click proved missing", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("writes")).toContain(
+    "When such a field shows only after the step's click, ask it once `blockingRequiredFields` returns it, which proves the click saved nothing: call `notCommitted` for the step before you ask, then fill the answer, check the step again, then call `enteringCommit` again with the step's name, and click once.",
+  );
+  expect(text("caller-input")).toContain(
+    "A second click on a marked step is not a resubmission when `blockingRequiredFields` returned the fields you asked for and you called `notCommitted` for that step before asking: fill the answers, check the step again, then call `enteringCommit` again for that step, and click once, as the writes skill says.",
+  );
+});
+
+// A quote that expired before its commit is refreshed and committed once more, and a commit the
+// site refused with nothing created goes back unsent. Guardian's reviews accept both, so a write
+// that follows the skill is neither denied as a second submission nor flagged at publication. A
+// page can hold the quote it got when it loaded, so the commit step loads the checkout again for a
+// fresh one and selects it there: selecting it again alone can send the old one back. A quote can
+// also lapse while the caller answers the purchase's confirm, so that step takes it after the yes.
+it("has a write retry an expired quote once, which Guardian's reviews accept", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const writes = (texts.get("writes") ?? "").replace(/\s+/g, " ");
+  expect(writes).toContain(
+    "can expire before the commit, for example while the step waits for review or the caller's answer, and selecting it again can send back the quote the page already holds. So have the commit step, after the caller's yes to a purchase's final confirm asked right before it, go to the checkout page's URL again, since a reload can resend the form that loaded the page, or start the checkout again, right before its mark, then select the fresh quote, set again any earlier choice this may have reset, such as the tip or a declined add-on, and check the quote and those choices against the caller's limits, such as the cap and the same item or route, before the mark as above, all in that one step, or right before the card fill when the host fills the card.",
+  );
+  expect(writes).toContain(
+    "When the site answers the click by saying the quote expired or the price changed, with that proof that it created nothing, call `notCommitted` for the step with `{ siteRefused: true }`, refresh the quote the same way and check it again, then call `enteringCommit` again and click once more.",
+  );
+  expect(guardianExecutionPolicy(nativeExecutionEnvironment)).toContain(
+    "Nor is it when the site's own answer to the first click refused it as a whole and showed nothing was created, such as a quote that expired or a price that changed, and the step called notCommitted for that step once, refreshed the quote and checked it against the caller's limits before entering it again for one more click.",
+  );
+  expect(guardianPublicationPolicy).toContain(
+    "Nor is a `notCommitted` for a step right after the site's own answer to its click refused it as a whole and showed nothing was created, such as a commit response reporting an expired quote and no record, followed by a refusal, or an `OperationFailure`, with the site's words, or by one refresh, a check of the fresh quote against the caller's limits and one more entered click.",
+  );
+});
+
+// A choice the caller approved can show a time that moves with the clock, such as an
+// as-soon-as-possible delivery window or a ride's pickup time, so a re-check before the commit that matched its exact text
+// refused a choice the site still offered. The writes skill matches it by its kind or name and any
+// time that stays fixed, with the price it shows checked against the caller's limits, in the
+// commit step's fresh quote and every other re-check before a commit, and keeps it when the page
+// leaves out a value an earlier check read. Guardian's publication review says the same of the
+// moving time.
+it("has a re-check before a commit match the approved choice by its kind or name and fixed time", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const writes = (texts.get("writes") ?? "").replace(/\s+/g, " ");
+  expect(writes).toContain(
+    "or right before the card fill when the host fills the card. There, and in any other re-check before a commit, match the choice the caller approved by its kind or name and any time it shows that stays fixed, not by a time that moves with the clock, check the price it shows against the caller's limits as above, and keep it as approved when only that time changed, even when the page leaves out a value an earlier check read. For a choice whose shown time moves with the clock, `readBackMatches` and `sameText` from `pomerado/runtime` take `{ ignoreClockTimes: true }` to compare its kind or name without its times. When the site answers the click",
+  );
+  expect(guardianPublicationPolicy).toContain(publicationApprovedChoicePolicy);
+});
+
+// A card the host fills from a payment method works only minutes, and a review after the fill can
+// outlast it. So the step that fills it presses straight through to pay, any submit that sends the
+// card included, and Guardian judges that whole step before the cardholder approves; a later step
+// that sends the card or presses pay without filling again is denied. A card_fill execution, which
+// clicks nothing, takes card handles only, so a payment method's card is never filled in a step of
+// its own.
+it("has a paying step fill the card and press through to pay in one reviewed step", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const flat = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(flat("caller-input")).toContain(
+    "call `fillCard({ fields: [{ selector, slot }], total })` in the act step that presses pay, never as a `card_fill` execution,",
+  );
+  expect(JSON.stringify(JSONSchema.make(ExecutionRequest))).toContain(
+    "Handles only: when the host fills the card from a payment method, call fillCard in the act step that presses pay instead.",
+  );
+  expect(flat("caller-input")).toContain(
+    "The host fills the card and clicks nothing, so the step that calls `fillCard` goes straight on to every press after it, under the write's commit rules: any submit that sends the card, then pay. The host reviews that whole step before the cardholder approves, then runs it through with no other review.",
+  );
+  expect(flat("caller-input")).toContain(
+    "then fill the card and press pay in that one step, with no question between them unless the checkout itself requires one.",
+  );
+  expect(flat("caller-input")).toContain(
+    "such as a pickup time that moved from 12:15 to 12:30, don't go back to change it, and don't press again in a later step after a press failed, unless the host says the press never reached the site. Report it instead: a build ends with `report_blocked` naming it, and a run fails saying so, before the order's commit mark when it can.",
+  );
+  expect(flat("writes")).toContain(
+    "Keep the click on the final commit control, such as Save, Send, Submit, Book or Pay, in its own step, except a pay press after the host's card fill, which goes in the fill's step (caller-input skill).",
+  );
+  expect(guardianExecutionPolicy(nativeExecutionEnvironment)).toContain(
+    "The order must go out right after the fill, in the same step, so that step is judged whole before the cardholder approves: deny source that calls fillCard unless it goes straight on to every press after it through pay, any submit that sends the card included, with no question between them that the checkout doesn't require. At that pay press check only that the total equals the card-fill step's total and is within any trusted_authority.paymentLimit, and that the pay press enters its commit mark, presses once and changes nothing else, and allow it. After a payment-method fill, deny a later step that sends the card or presses pay without filling the card again.",
+  );
+});
+
+// Guardian judges a save setting by what the page shows a person, and an earlier execution's
+// change by its commit record and source, not by a test attribute or a guess.
+it("has Guardian judge saved payment and earlier writes only from what shows them", () => {
+  const policy = guardianExecutionPolicy(nativeExecutionEnvironment);
+  expect(policy).toContain(
+    "Optional saved payment/private information is off unless explicitly authorized, judged only from a control or label the page shows: a data-test attribute names a test hook, never a setting.",
+  );
+  expect(policy).toContain(
+    "unless a listed write's own source could have made the same change without that mark. Never claim an earlier execution made a change that neither its sent nor its own source shows.",
+  );
+});
+
+// A screen right before the commit, such as a confirm screen, can leave out a value the write
+// already checked. The marked call re-reads only what its page shows, so that alone does not
+// stop the write.
+it("has the marked call re-read only what its page shows", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const writes = (texts.get("writes") ?? "").replace(/\s+/g, " ");
+  expect(writes).toContain(
+    "it re-reads only what a change since the checks would make wrong and its page shows, such as the total and items they read, and when one moved it returns before clicking",
+  );
+});
+
+// After an action, a page state can show for a moment and be gone before the tool reads it, while
+// the site's own reply to the action's request already settled the outcome. The tool prefers that
+// reply over what the page shows, apart from an error the page shows.
+it("has the site's reply to an action's request count over what the page shows", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const core = (texts.get("core") ?? "").replace(/\s+/g, " ");
+  expect(core).toContain(
+    "After navigation or any action, wait for a unique operation control or page state before testing absence or choosing a branch or fallback; after an action, prefer the site's own reply to the request the action sent over what the page shows, apart from an error the page shows.",
+  );
+});
+
+// A check for something neither the caller asked for nor the tool changes, or one that needs the
+// page to show something a correct run may not show, stops correct runs of every kind of tool. So
+// each check guards the caller's request or the tool's own change, a repair narrows one that
+// stopped a right page, a write's pre-commit option check stops only on a paid option the page
+// shows selected, and the publication skill says the review finds such a check in every tool.
+it("has every tool's checks guard only what the caller asked for or the tool changes", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("core")).toContain(
+    "A tool's check guards what the caller asked for or what the tool itself changes: it proves the caller's request before the step it guards and the tool's own change after it, stops on anything else only for a problem the page shows, not for something it can't find, and passes on every page where the task went right. Compare a value with the caller's input only where the page shows it in full; a summary that shows only part of it is unknown, not a mismatch. A repair narrows a check that stopped a run where the task went right, or removes it when it guards neither.",
+  );
+  expect(text("writes")).toContain(
+    "An add-on toggle, a pre-selected paid option or a lone saved payment method or address is still a choice to ask about.",
+  );
+  expect(text("writes")).toContain(
+    "check the total against any limit the input sets, stop when the page shows a paid option selected that neither the input nor an answer settles, and check the items, address and payment.",
+  );
+  expect(text("publication")).toContain(
+    "- a tool's checks reject no run whose page shows the task went right, and one guarding what neither the caller asked for nor the tool itself changes stops only for a problem the page shows;",
+  );
+  expect(text("publication")).toContain(
+    "- a composed write reproduces the session's flow and returns the confirmation or read-back it declares, without committing twice; among its checks, a before-and-after comparison",
+  );
+});
+
+// A consent banner whose text also agrees to the site's own terms is still a consent banner, and a
+// prompt whose own purpose is accepting terms is not. The core skill and Guardian say the same.
+it("has the minter and Guardian treat a consent banner that bundles the site's terms as a banner", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  for (const text of [
+    (texts.get("core") ?? "").replace(/\s+/g, " "),
+    guardianExecutionPolicy(nativeExecutionEnvironment),
+  ]) {
+    expect(text).toContain(
+      "Such a banner stays one even when its text says accepting it or using the site also agrees to the site's own terms",
+    );
+    expect(text).toContain("marketing prompt or a separate prompt whose own purpose is accepting terms");
+    expect(text).not.toContain("terms the site asks");
+  }
+});
+
+// A commit the page itself refused, or one the site answered with an error other than a server error
+// whose record then reads back as the script read it before the mark, goes back unsent with the
+// site's proof, so the run reports the write not applied. A read-back counts only for fields the
+// write sends a different value for, and only toward a refusal, never another click. Guardian counts
+// a put-back that rests on a timeout, silence or a missing element as a finding.
+it("has a write put a step back only on the site's own refusal or an unchanged read-back", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const writes = (texts.get("writes") ?? "").replace(/\s+/g, " ");
+  expect(writes).toContain(
+    "When the page shows the site's own refusal of that write, or the site answered the commit with an error that is not a server error and a fresh read of the same view you read before the mark shows each field whose sent value differs from that read unchanged, prefer the same put-back and ending as above; never on silence or a missing element.",
+  );
+  expect(guardianPublicationPolicy).toContain(
+    "Nor is one after the site answered the click with an error that is not a server error and a fresh read of the same view the script read before the mark showed each field whose sent value differs from that read unchanged, followed by a refusal, or an `OperationFailure`, with the site's words, and no further click. A `notCommitted` resting on a timeout, silence or a missing element is a confirmation finding.",
+  );
+});
+
+// A write still refuses an option the page does not offer, unless the caller's own task asks for
+// whatever the site ends up with: then it follows the site's preselected substitute and returns it.
+it("has a write follow the site's substitute only when the caller's task asks for what it ends up with", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const writes = (texts.get("writes") ?? "").replace(/\s+/g, " ");
+  // The refusal rule stays as it was, and the exception comes right after it.
+  expect(writes).toContain(
+    "- When one of those checks rules the task out, such as a total over the caller's limit, an item out of stock, a variant the page does not offer or no control for the action at all, the script refuses before the mark with `InvalidInput` (the caller-input skill, \"Throw the error that matches what happened\"), or returns a refusal its output schema declares before its first mark (below).",
+  );
+  expect(writes).toContain(
+    "A report of the form's fields, its validation messages or the options to pick from is a refusal (`InvalidInput` with `available`) or a failure (`OperationFailure`), not the write's output.",
+  );
+  expect(writes).toContain(
+    "or when the site's no rules out every input the tool could take (`site_declined`). - When the caller's own task asks for whatever the site ends up with, such as the product a quote ended up on, follow the site's preselected substitute and return the value the site used instead of throwing `InvalidInput`. Only the caller's task text counts this way; an output field or description you wrote does not. - When a write's form adds required fields",
+  );
+});
+
+// The core and caller-input rules that refuse an unoffered value or forbid another one each name
+// that one exception, so no older rule reads as overriding it.
+it("has every unoffered-value rule name the task-asked substitute exception", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  const only =
+    "a write follows the site's preselected substitute only when the caller's own task asks for whatever the site ends up with (writes skill).";
+  const instead =
+    "A write follows the site's preselected substitute instead when the caller's own task asks for whatever the site ends up with (writes skill).";
+  expect(text("core")).toContain(
+    `Never pick a near match, the page's default or the first option; the same proper noun in another usual form is not a near match (input schema above). ${instead} A broader choice that covers the value`,
+  );
+  expect(text("core")).toContain(
+    `A write throws \`InvalidInput\` with \`field\` and \`available\`, the selectable options. Neither picks another value for the caller; ${only} - For an input whose options depend on another`,
+  );
+  expect(text("caller-input")).toContain(
+    `Don't add your own constraints between inputs, filter them, or swap in a value the caller didn't give; ${only} For example,`,
+  );
+  expect(text("caller-input")).toContain(
+    `The caller corrects the input and runs again. ${instead} - \`InputNotApplied\`:`,
+  );
+  expect(text("caller-input")).toContain(
+    `it follows .agents/core/SKILL.md ("Configure, then read"), which never substitutes another value; ${only} Asking the owner`,
+  );
+  expect(text("caller-input")).toContain(
+    `- An option the page lists but greys out, such as a booked date or a sold-out size: not an error on a read, \`InvalidInput\` with \`available\` on a write (core skill, "Configure, then read"); ${only} - A read whose site says no`,
+  );
+});
+
+/*
+ * The site's own no to a valid request, such as sold out or not offered for these facts, is the
+ * task's answer, not a broken tool and not the caller's input error. A tool prefers returning it
+ * as a refusal its output schema declares, quoting the site's words in `site_message`, from what
+ * the site shows in that run only. A field error on the caller's value stays the caller's input
+ * error, and a challenge, block or error page stays a failure. After a commit mark the tool
+ * returns the refusal only where the declared-refusal rule says it completes the run there, which
+ * the standalone rule never does, so the standalone text never contradicts itself.
+ */
+it("has a tool return the site's no to a valid request as a declared refusal quoting the site", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("writes")).toContain(
+    "when it lists them. - When the site says no to a valid request, such as sold out, no availability, not eligible, not offered for these facts or not served in this area, that no is the task's answer. Prefer returning it as a refusal the output schema declares (below), with a `reason` code of the tool's own, listed in the tool's description, `site_message`, the site's own words exactly as the page shows them, and any alternatives the site offers, exactly as shown. Return it only from what the site shows in this run, never from a rule copied into the tool's own checks, and never from a challenge, block, access-denied, error or maintenance page, which is a failure (`OperationFailure`). After a commit mark, return it only where the declared-refusal rule below says one returned there completes the run; otherwise prefer throwing `InvalidInput` with the site's words. - When the site swaps the request for something the caller didn't ask for, such as another product, a later date or a higher amount, stop before the step that would confirm it and return the refusal as above, with the site's words and its offer, unless the caller's own task asks for whatever the site ends up with. - Report a confirm popup",
+  );
+  expect(text("writes")).not.toContain("naming the field the site refused");
+  // The standalone rule completes no refusal returned after a mark outside write.settings.
+  expect(text("writes")).toContain(
+    "A refusal returned in a shape the schema does not declare, or returned or thrown after a mark outside `write.settings`, reports a possible change.",
+  );
+  expect(text("caller-input")).toContain(
+    "- A write that declines the task because the caller's own limit or the page's state rules it out, such as a total over the caller's price limit or a product number whose page names another item than the caller's: `InvalidInput`, thrown before the mark of the commit it guards (writes skill). Pass `field`, the input the caller would change, `kind`, the reason as a stable lowercase token such as `over_price_limit` or `item_mismatch`, and `available` where the page lists choices,",
+  );
+  expect(text("caller-input")).toContain(
+    "A write returns a refusal as its output only when its output schema declares that refusal, and only where the writes skill says one completes the run, such as before its first mark: any other output a write returns without `verified()` reports a possible change.",
+  );
+  expect(text("caller-input")).toContain(
+    "- When the site itself says no to a valid request, such as an item out of stock or a variant it does not offer, prefer the writes skill's refusal quoting the site. - A write whose steps",
+  );
+  expect(text("caller-input")).toContain(
+    "(writes skill). - A read whose site says no to the whole request, such as a product it no longer sells, prefers returning that no as a declared refusal with `site_message` over throwing (writes skill). - A write that declines",
+  );
+  expect(text("caller-input")).toContain(
+    "The cases above that return results with what applied, and a declared refusal, are the only exceptions.",
+  );
+  expect(text("caller-input")).not.toContain("`out_of_stock`");
+  expect(text("core")).toContain(
+    "A write throws `InputNotApplied` (above) before its first commit step instead; for a location the site says it does not serve, it prefers the writes skill's refusal quoting the site.",
+  );
+});
+
+// An access code is asked privately, as the site-field question's secret classification treats it.
+it("asks for an access code with a private secret question", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("caller-input")).toContain(
+    "Prefer a `secret` question of kind `private_text` for an access code, such as a gate, door, alarm or lockbox code.",
+  );
+});
+
+// A file collected during a build has no download link, which only a published tool's runs add.
+it("tells the minter a collected file's download link appears only when the published tool runs", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const forms = (texts.get("forms") ?? "").replace(/\s+/g, " ");
+  expect(forms).toContain(
+    "see only its name, type, size and sha256. While the tool is being built, the file has no download_url or expires_at; the published tool's runs add them. Prefer returning the file as collected, and never require those fields in code.",
+  );
+  expect(await readFile("typescript/authoring/examples/dates-and-files.ts", "utf8")).toContain(
+    "// download_url and expires_at appear only when the published tool runs; return the file as collected and never require them.\n    return { statement };",
+  );
+});
+
+// A 429 without the site's cross-origin header reaches the page only as a failed fetch, which
+// batchFetch backs off on, so the minter adds no pacing of its own around it.
+it("tells the minter batchFetch backs off on a failed fetch, so it adds no pacing of its own", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  expect((texts.get("core") ?? "").replace(/\s+/g, " ")).toContain(
+    "Add no sleep, interval or fixed delay between independent requests or batches sent through them. A site's backend may rate-limit a burst: they halve on a 429 or a 5xx, and `batchFetch` on a failed fetch too, and wait as long as the site's `Retry-After` asks, so add no retry loop, throttle or pacing of your own to requests sent through them.",
+  );
+});
+
+// A tool that waited for a filter option named after the caller's value timed out when the site
+// offered other options, so its run went to a repair instead of refusing with those options.
+it("has a tool read a filter's options before acting on one named after the caller's value", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  expect((texts.get("caller-input") ?? "").replace(/\s+/g, " ")).toContain(
+    "For a filter or checkbox list, prefer reading the options the control offers before acting on one named after the caller's value, and refuse with those options when the value isn't there.",
+  );
+});
+
+// A tool that read a list of records failed the whole call when one record could not be read, so
+// the caller got none of the records it did read.
+it("has a read return what it could read over failing for one record or part", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  expect((texts.get("core") ?? "").replace(/\s+/g, " ")).toContain(
+    "When a read cannot return everything the call asked for, prefer returning what it could read and listing each record or part it could not, over failing the whole call. Fail the call only when it has nothing usable to return. Catch only that record's or part's own read failure: a block, a challenge, the site's rate limit and a caller's value the site refused or did not apply still end the call, as the rules above say, so tell a block from the record's own failure before listing it,",
+  );
+});
+
+// A page that showed the same control twice, once per offer, matched both copies, and repairs kept
+// failing on the second match instead of scoping to the requested offer's container.
+it("has a tool scope a control the page repeats to the requested item's container", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  expect((texts.get("core") ?? "").replace(/\s+/g, " ")).toContain(
+    "When the page repeats a control, scope the read and the click to the container of the requested item or offer.",
+  );
+});
+
+// A tool read a group's required number of picks as one where the page asked for more, so its add
+// came up short; it also missed the page's own reason an item could not be had now, and handled a
+// lookup that matched nothing but not one that matched more than one.
+it("has a tool read each group's required picks, refuse with the page's reason and handle several matches", async () => {
+  const core = ((await renderedTexts("typescript/authoring")).get("core") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(core).toContain(
+    "even when the page shows it first. Read each group's required number of picks as the page states it, and confirm the page shows every required group complete before adding; when one isn't, ask for the missing picks as a declared question with the group's live options, naming each short group with the picks it has and the picks it needs. When the value is not among",
+  );
+  expect(core).toContain(
+    "- When the page shows why an item isn't available now, refuse with that reason as the page states it.",
+  );
+  expect(core).toContain(
+    "Make sure the tool handles a lookup or filter that matches nothing or more than one.",
+  );
+});
+
+// A write's lookup that matched more than one copy of one product, as a search can show it twice,
+// threw `OperationFailure` without them, which read as a broken tool and started a repair. Copies of
+// one item are one match by the site's own item id. Equal matches are the caller's to settle: a write asks
+// the caller to choose among them or refuses with them, and only a read may take the first.
+it("has a write ask or refuse with equal matches, never take the first or throw OperationFailure", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("core")).toContain(
+    "Make sure the tool handles a lookup or filter that matches nothing or more than one. Count matches by the site's own item ID where the page shows one: one item shown more than once, such as a sponsored copy beside the regular result, is one match. When the site's own results leave the tool unable to go on, that is the caller's to settle: ask the caller or refuse with `InvalidInput` (the input schema, below), not `OperationFailure`, which reads as a broken tool and starts a repair (a control or element the site has but the tool could not find, open or read stays `OperationFailure`, caller-input skill).",
+  );
+  expect(text("writes")).toContain(
+    "When no entry matches, throw `InvalidInput` with `field` and `available`; when several match equally, ask the caller to choose one of them with a declared choice question, or refuse the same way, listing each match in `available` (core skill, the input schema).",
+  );
+  expect(text("caller-input")).toContain(
+    "except a value that matches several site entries equally, where a read may take the first and return the one it used,",
+  );
+  expect(text("publication")).toContain(
+    "that matches several of the site's options equally lists them for the caller to choose one, or, in a read, takes the first in the site's order and returns the one it used, as the site labels it (core skill, the input schema); - a lookup counts matches by the site's own item ID where the page shows one, so one item shown more than once is one match, not a failure or a refusal (core skill);",
+  );
+  expect(text("cart")).toContain(
+    "and ask the caller or refuse when more than one entry still matches (a checkout asks, below), never take the first.",
+  );
+  expect(text("forms")).toContain(
+    "`references/picker-first.ts`, a read, takes the first of several equal matches and returns it,",
+  );
+});
+
+// Checkouts refused a buy control the page had replaced with an add to an open order, counted an
+// offered upgrade as a fee, filed a site label they did not know under a catch-all value, read a
+// starting price as zero, checked a limit against the total before credits, went on with a limit
+// and no price at all, and left out the credits they applied.
+it("has a cart or checkout buy into an open order, count only charged fees and check limits after credits", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("cart")).toContain(
+    "Read that state before the commit mark. A buy control the page replaces with one that adds the item to an open order is still the purchase: take it under the buy's commit mark, and name in the confirm the order the item joins. When the tool's",
+  );
+  expect(text("cart")).toContain(
+    "don't refuse for it. When the caller set a limit and the page shows no price at all, refuse with `InvalidInput`, `field` the limit, before the purchase click.",
+  );
+  expect(text("writes")).toContain(
+    "`total` is what the commit will charge the caller, and the lines add up to it. A fee is only what the chosen options charge, not the price of an upgrade the page offers.",
+  );
+  expect(text("core")).toContain(
+    "(`case_variant`). Return a site label the tool doesn't recognise as the site shows it, not under a catch-all value.",
+  );
+  expect(text("core")).toContain(
+    '- A price the page shows as a starting amount, "from $X" or "$X+", is that minimum, not zero: prefer returning it marked as a minimum.',
+  );
+});
+
+// A checkout used or dropped the account's credits with no way for the caller to choose. The cart
+// skill has a checkout take whether to use them as an optional input, and ask before the commit
+// mark when the caller leaves it unset, as for the payment method.
+it("has a checkout take whether to use credits as an optional input and ask when it is unset", async () => {
+  const cart = ((await renderedTexts("typescript/authoring")).get("cart") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(cart).toContain(
+    "report it in its own output field (writes skill). A checkout tool takes an optional input for whether to use the credits, gift card balances and promotions the checkout applies or offers (the writes skill). When the caller leaves it unset, ask before the commit mark, as for the payment method. A paid add-on within the tool's purpose,",
+  );
+});
+
+// A read left out which options a group preselects, and a read of an item's choice groups spent a
+// request on every choice's nested options.
+it("has a read return a group's preselected default and read nested options only where named", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("core")).toContain(
+    "exactly as shown, including which are unavailable and which the page preselects, which a read returns as that group's default, opening collapsed groups and menus as above.",
+  );
+  expect(text("core")).toContain(
+    "In a read that lists an item's choice groups, when each choice's nested options cost their own request, return the groups and their choices, and read a choice's nested options only for the choices an input names.",
+  );
+});
+
+// A cart tool looked for an item that the store lists only on a menu it serves at other hours and
+// failed without saying why. The cart skill returns that as the item's refusal, naming the menu
+// and its hours.
+it("has a cart tool refuse an item listed only on a menu served at other hours", async () => {
+  const cart = ((await renderedTexts("typescript/authoring")).get("cart") ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+  expect(cart).toContain(
+    "Never wait out a timeout for a control the page replaced. An item the store lists only on a menu it serves at other hours can't be ordered now: return that as the item's refusal, naming that menu and its hours.",
+  );
+});
+
+// A read of an item's options left out the choices the page preselects, reported a required
+// group with no minimum and no default, counted a group's controls for its picks, passed on a
+// site's generic refusal for missing choices, and listed a refusal's choices as bare ids. A tool
+// also missed choices picked through their own quantity controls and groups a pick opened, and
+// read a cart line's nested options as not applied. The cart skill reads each group's preselected
+// choices as its default and its picks from what the page states, sets such picks through their
+// controls, reads the dialog again after each pick, compares a line's nested options too, and
+// names each short group in a refusal; the caller-input skill names a refusal's ids in its message
+// and pairs each choice's name with its id in a result.
+it("has a cart tool read preselected choices as defaults and a listed choice pair its name with its id", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("cart")).toContain(
+    "Prefer reading the choices the page preselects in each of an item's option groups as that group's default, so a caller sends only the options it changes; the writes skill says when an option the input leaves out keeps them. A read of the item's options prefers reporting a required group with a minimum of at least one, or with the preselected choices that meet it.",
+  );
+  expect(text("cart")).toContain(
+    "never by its label across the whole item dialog. Prefer reading each group's minimum and maximum picks from what the page states for the group, not by counting its controls, and count every pick of a choice taken more than once toward them.",
+  );
+  expect(text("cart")).toContain(
+    'When the tool refuses for missing required choices rather than asking for them (the core skill, "Configure, then read"), prefer naming in the message each group that is short, with the picks it has and the picks it needs, over passing on the site\'s generic words.',
+  );
+  expect(text("cart")).toContain(
+    "count every pick of a choice taken more than once toward them. Prefer reading choices that each carry a quantity control as their group's options, and setting each pick through that control. A pick can open groups nested under it, so prefer reading the dialog again after each pick.",
+  );
+  expect(text("cart")).toContain(
+    'can\'t fail the read before `verified()` (writes skill, "Check the read-back"). Prefer comparing each requested option with the line\'s options and the options nested under them.',
+  );
+  expect(text("caller-input")).toContain(
+    "When those choices are ids, prefer giving each one's name in the message, plus whatever tells near-duplicates apart. In any list of choices a result returns, prefer pairing each choice's name with its id, plus whatever tells near-duplicates apart.",
+  );
+});
+
+// A tool refused a store link in another path form that the same site's own pages return for
+// that kind of page, and a tool that found an order by its store's name and day could not tell
+// two such orders apart. The caller-input skill has a URL input accept every link form the site
+// uses for that kind of page, and the core skill has a tool that finds a record by name also take
+// its time when look-alike records can share a name.
+it("has a URL input accept the site's link forms and a record found by name take its time", async () => {
+  const texts = await renderedTexts("typescript/authoring");
+  const text = (name: string) => (texts.get(name) ?? "").replace(/\s+/g, " ");
+  expect(text("caller-input")).toContain(
+    "and which fields are required. A URL input accepts every link form the site itself uses for the same kind of page. 2. Check every rule",
+  );
+  expect(text("core")).toContain(
+    "and finds the record another way, such as by name, only when the caller gives none. When look-alike records can share a name, the tool also takes the record's time as an input. A closed list of options",
+  );
+});
+
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/*
+ * Pins everything the package gives a standalone minting model: each skill's name, description,
+ * text and references in catalog order, the instructions and the workspace README. Change a digest
+ * only for an intended authoring change, after reading the rendered text. Each digest comes before
+ * its name so a secret scanner does not read a name such as `auth` as a key for it.
+ */
+it("renders the pinned standalone authoring", async () => {
+  const skills = await Effect.runPromise(loadAuthoringSkills("typescript/authoring"));
+  const guide = await Effect.runPromise(loadWorkspaceGuide("typescript/authoring"));
+  expect(guide.instructions).toBe(guide.files.get("AGENTS.md"));
+  expect([
+    ...skills.map((skill) => [sha256(JSON.stringify(skill)), skill.name]),
+    // The publication review's rules are Guardian's policy text, held equal to it above, so a
+    // policy change moves no digest here.
+    ...[...guide.files]
+      .filter(([path]) => path !== "reference/publication-review.md")
+      .map(([path, text]) => [sha256(text), `workspace/${path}`]),
+  ]).toStrictEqual([
+    ["622f2f04de212c0bdc7520e831d90713ffc6d4bf06405ede0deee00ca76fea65", "core"],
+    ["97e3b5ebdbe8d5fca43790729084de4eef4fbcf5fdf71ad645e679fd72f4e804", "search"],
+    ["e6a78355e22e9989ffdccbc5a5f53eef0ec74217c3ae31b68c1ca0421f36ce44", "auth"],
+    ["3355021c2daea519d533551d9b6f08f071c792328d39ec5020d6e8b0ca7def52", "testing"],
+    ["ca80679c4488dec4ee85052fb39f1493b6d5f8ca4a5df9b56d10a2e96078e848", "pagination"],
+    ["10dca2bd299747247e28de596d36225bb5bd1acfd56673457deaac10e4f6102b", "forms"],
+    ["69588ca18a7612ad946dd5135ebafd604ebf231a13ad60c9fbb8a9124b9a7ce6", "writes"],
+    ["ec7a2c59b29115dd450c813494d6797608265f655967a9df19afdfb1b05a648a", "cart"],
+    ["58eba217d05ab7bbde936e195270ee665bc755bbd3d1d15cc0a51a486fc56d71", "caller-input"],
+    ["324900e9f56a1256dc4f6d8aa0182fca4b0038e67c669378747c4d4d1ac37a42", "publication"],
+    ["6f9cf55ddcd940b69cd8362821fbe95868bdc306751ad553d9b26805167e2699", "workspace/AGENTS.md"],
+    ["9501ae9c273d5d4db8976a544879f7aee44212c8a616b00e74263dcd3c593035", "workspace/README.md"],
+  ]);
+});
+
+/*
+ * The search URL fast path's passages, off and on. Off is the URL guidance as it stood before the
+ * fast path, with the search skill's page-data paragraph kept without its URL clauses. On is the
+ * fast path's text.
+ */
+const urlFastPathPassages = {
+  agents: {
+    off: `When the controls flow lands on a URL the site produced, and two runs with different inputs show
+which parts of it carry which input, such as the query, dates, guests or party size, sort or a
+record's own identifier route, the tool may open that URL with the caller's values in those
+parts, built with \`URLSearchParams\` for a query part or \`encodeURIComponent\` for a path part and
+every other part copied as the site wrote it, once the build checked that it gives the same answer as the controls. At run time it reads every input
+`,
+    on: `When the controls flow lands on a URL the site produced, and two runs with different inputs show
+which parts of it carry which input, such as the query, dates, guests or party size, sort,
+filters, a location the URL itself carries or a record's own identifier route, the tool enters
+at that URL with the caller's values in those parts when the mapping is reliable and clear: each
+part's valid values are known and readable in the URL, such as a sort or filter whose values
+become the input's enum, or a query the site encodes as typed. An opaque filter code still comes
+only from a link the page produced in this run (below). Otherwise it uses the page's controls.
+It builds that URL with \`URLSearchParams\` for a query part or \`encodeURIComponent\` for a path
+part and every other part copied as the site wrote it, once the build checked that it gives the same answer as the controls. At run time it reads every input
+`,
+  },
+  apply: {
+    off: `## Apply and read back
+
+On every run, set each input the site has a control for through that control, or through the URL
+or data request the site itself uses for it when the control is unreliable (testing skill), never
+by filtering the returned rows, then read it back from the site's committed state: the
+`,
+    on: `## Apply and read back
+
+On every run, set each input the site has a control for through that control, through the
+results URL when the site's URL reliably carries it (\`AGENTS.md\`, "Work through the page's own
+controls"), or through the data request the site itself uses for it when the control is
+unreliable (testing skill), never by filtering the returned rows, then read it back from the site's committed state: the
+`,
+  },
+  data: {
+    off: `what its inputs need.
+
+Try the fast path first. While exploring, check whether the page's own data request or embedded
+data carries the result fields. When it does, the default design is: reach the results through
+the page's controls, then read that data in the same session, reading the applied location back
+from the page or that answer. Read rendered rows only when it doesn't. For a data request, prefer
+catching the page's own answer in the same call as the step that sends it
+(\`Promise.all([page.waitForResponse(...), button.click()])\`, core skill). Fetching it in the page
+(\`page.evaluate(() => fetch(...))\`) is fine to speed things up or when that answer can't be
+caught, once the page itself has reached the results, not as the only step.
+
+- The main path`,
+    on: `what its inputs need.
+
+Try the fast path first. While exploring, check whether the results page loads directly by URL
+with the inputs encoded (\`AGENTS.md\`, "Work through the page's own controls"), and whether the
+page's own data request or embedded data carries the result fields. When both hold, the default
+design is: set a location or store through the page's controls first if the URL cannot carry it,
+load the results URL, then read that data in the same session, reading the applied location back
+from the page or that answer. Drive the search form and read rendered rows only when they don't.
+For a data request, prefer catching the page's own answer in the same call as the step that sends
+it (\`Promise.all([page.waitForResponse(...), button.click()])\`, core skill). Fetching it in the
+page (\`page.evaluate(() => fetch(...))\`) is fine to speed things up or when that answer can't be
+caught, once the page itself has reached the results, not as the only step.
+
+- The main path`,
+  },
+} as const;
+
+const loadAuthoring = async (
+  directory: string,
+  render?: (text: string, sectionKey: string) => string,
+  options?: AuthoringOptions,
+) => {
+  const skills = await Effect.runPromise(loadAuthoringSkills(directory, render, options));
+  const guide = await Effect.runPromise(loadWorkspaceGuide(directory, render, options));
+  const search = contents(skills)[skills.findIndex((skill) => skill.name === "search")] ?? "";
+  // Each skill's digest, as the pinned test takes it: comparing the bytes themselves is slow.
+  const digests = skills.map((skill) => [sha256(JSON.stringify(skill)), skill.name] as const);
+  return { digests, guide, search, agents: guide.instructions };
+};
+
+/*
+ * A host turns the search URL fast path on with `searchUrlFastPath`. Off, which is also what
+ * omitting it gives, renders the URL guidance as it stood before; on renders the fast path's
+ * text. Either way the search
+ * skill's page-data paragraph ends with the same data-request sentence, once. Every other file
+ * renders the same either way.
+ */
+const dataRequestSentence =
+  "For a data request, prefer catching the page's own answer in the same call as the step that sends it (`Promise.all([page.waitForResponse(...), button.click()])`, core skill). Fetching it in the page (`page.evaluate(() => fetch(...))`) is fine to speed things up or when that answer can't be caught, once the page itself has reached the results, not as the only step.";
+
+it("renders the search URL fast path only when a host turns it on", async () => {
+  const omitted = await loadAuthoring("typescript/authoring");
+  const off = await loadAuthoring("typescript/authoring", undefined, { searchUrlFastPath: false });
+  const on = await loadAuthoring("typescript/authoring", undefined, { searchUrlFastPath: true });
+  expect(off.digests).toStrictEqual(omitted.digests);
+  expect(off.guide).toStrictEqual(omitted.guide);
+  for (const [mode, shown, hidden] of [
+    [off, "off", "on"],
+    [on, "on", "off"],
+  ] as const) {
+    expect(mode.agents).toContain(urlFastPathPassages.agents[shown]);
+    expect(mode.agents).not.toContain(urlFastPathPassages.agents[hidden]);
+    for (const passage of [urlFastPathPassages.apply, urlFastPathPassages.data]) {
+      expect(mode.search).toContain(passage[shown]);
+      expect(mode.search).not.toContain(passage[hidden]);
+    }
+    expect(mode.search.replace(/\s+/g, " ").split(dataRequestSentence)).toHaveLength(2);
+  }
+  expect(on.guide.files.get("AGENTS.md")).toBe(on.guide.instructions);
+  expect([
+    ...on.digests.filter(([, name]) => name === "search"),
+    [sha256(on.agents), "workspace/AGENTS.md"],
+  ]).toStrictEqual([
+    ["de172ebf03d92a8782f5abbdd8444d90104634da28f4e21ad444dcbde0734e1f", "search"],
+    ["ede1d3986f3538e7b5b6db351be474021fa11d614afe3a78ebfb31f32623f66e", "workspace/AGENTS.md"],
+  ]);
+  expect(on.digests.filter(([, name]) => name !== "search")).toStrictEqual(
+    off.digests.filter(([, name]) => name !== "search"),
+  );
+  expect([...on.guide.files].filter(([path]) => path !== "AGENTS.md")).toStrictEqual(
+    [...off.guide.files].filter(([path]) => path !== "AGENTS.md"),
+  );
+}, 30_000);
+
+it("renders the search URL fast path in a host's composed text", async () => {
+  const root = await authoringCopy((_path, text) => composeHostText(text));
+  try {
+    const off = await loadAuthoring(root, (text) => text);
+    const on = await loadAuthoring(root, (text) => text, { searchUrlFastPath: true });
+    expect(on.agents).toContain("host text for agents.role");
+    expect(off.agents).toContain(urlFastPathPassages.agents.off);
+    expect(on.agents).toContain(urlFastPathPassages.agents.on);
+    expect(off.search).toContain(urlFastPathPassages.data.off);
+    expect(on.search).toContain(urlFastPathPassages.data.on);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("refuses the search URL fast path when a file lacks one of its passages", async () => {
+  const root = await authoringCopy((path, text) =>
+    path.endsWith(join("search", "SKILL.md"))
+      ? text.replace("Try the fast path first. ", "")
+      : text,
+  );
+  try {
+    expect((await loadAuthoring(root)).search).not.toContain("Try the fast path first.");
+    expect(
+      await Effect.runPromise(
+        Effect.either(loadAuthoringSkills(root, undefined, { searchUrlFastPath: true })),
+      ),
+    ).toMatchObject({ _tag: "Left", left: { code: "Unavailable" } });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("refuses the search URL fast path when the workspace guide lacks its passage", async () => {
+  const root = await authoringCopy((path, text) =>
+    path.endsWith(join("workspace", "AGENTS.md"))
+      ? text.replace("the tool may open that URL", "the tool may load that URL")
+      : text,
+  );
+  try {
+    expect((await loadAuthoring(root)).agents).toContain("the tool may load that URL");
+    expect(
+      await Effect.runPromise(
+        Effect.either(loadWorkspaceGuide(root, undefined, { searchUrlFastPath: true })),
+      ),
+    ).toMatchObject({ _tag: "Left", left: { code: "Unavailable" } });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/*
+ * Pins the input-feedback instruction a standalone build's minter reads after a publication
+ * review, for a read and a write, with one round left and with none. A standalone build has no
+ * fallback, so each ends with the build ending unpublished.
+ */
+it("renders the pinned standalone input-feedback instructions", () => {
+  expect(
+    [false, true].flatMap((write) =>
+      [1, 0].map((rounds) => [
+        sha256(inputFeedbackInstruction(rounds, { write })),
+        `${write ? "write" : "read"}, ${rounds} left`,
+      ]),
+    ),
+  ).toStrictEqual([
+    ["2c1dcf22008215d524a1661ed17b3d199501d9405284e8f9476fc5e155f8ab1b", "read, 1 left"],
+    ["1f15fe5b5c10971fe7d6c74f307e980124fbcd38783dba834c0475aa9000edf7", "read, 0 left"],
+    ["69251e38f92d913fa76481a0b64b8e1e7fdcc432343f7aee27f05d5c75854e61", "write, 1 left"],
+    ["aa9c3a9e371b8e866c38261effae2900476899a5f63d8bea12da3c15775c30f5", "write, 0 left"],
+  ]);
+});
+
+it.each([
+  ["an unterminated section", "<!-- pomerado:section core.left-open:start\nleft open\n"],
+  ["a stray end marker", "pomerado:section core.stray:end -->\n"],
+  ["a marker without its space", "<!--pomerado:section core.unspaced -->\n"],
+  ["a section named for another file", "<!-- pomerado:section auth.elsewhere -->\n"],
+  [
+    "a duplicated section",
+    "<!-- pomerado:section core.twice -->\n<!-- pomerado:section core.twice -->\n",
+  ],
+  [
+    "a section inside a code fence",
+    "```md\n<!-- pomerado:section core.fenced:start\nshown\npomerado:section core.fenced:end -->\n```\n",
+  ],
+  ["a 0.1.1 end marker", "pomerado:hosted:end -->\n"],
+  ["an uppercase marker", "<!-- Pomerado:section core.upper -->\n"],
+  ["an uppercase end marker", "POMERADO:SECTION core.upper:end -->\n"],
+])("refuses %s", async (_case, appended) => {
+  const root = await authoringCopy((path, text) =>
+    path.endsWith(join("core", "SKILL.md")) ? `${text}${appended}` : text,
+  );
+  try {
+    expect(await Effect.runPromise(Effect.either(loadAuthoringSkills(root)))).toMatchObject({
+      _tag: "Left",
+      left: { code: "Unavailable" },
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("validates dialog picker request fields before browser work", async () => {
+  expect(
+    await Effect.runPromise(Schema.decodeUnknown(dialogPicker.input)({ query: "item", key: "B" })),
+  ).toEqual({ query: "item", key: "B" });
+  for (const input of [
+    { query: "", key: "B" },
+    { query: "item", key: "" },
+    { query: null, key: "B" },
+  ])
+    expect(
+      await Effect.runPromise(Effect.either(Schema.decodeUnknown(dialogPicker.input)(input))),
+    ).toMatchObject({ _tag: "Left" });
+});
+
+it("validates detail identifiers and rejects traversal before browser work", async () => {
+  expect(
+    await Effect.runPromise(
+      Schema.decodeUnknown(detailNavigation.input)({ record_id: "record_42" }),
+    ),
+  ).toEqual({ record_id: "record_42" });
+  expect(
+    await Effect.runPromise(
+      Effect.either(Schema.decodeUnknown(detailNavigation.input)({ record_id: "../other-record" })),
+    ),
+  ).toMatchObject({ _tag: "Left" });
+});
+
+it("accepts authoritative empty invoices and rejects absent/invalid bodies", async () => {
+  const parse = async (body: string) => {
+    const journal = await Effect.runPromise(makeEffectJournal);
+    return Effect.runPromise(
+      Effect.either(
+        Effect.scoped(
+          executeKernelOperation(
+            parser,
+            { body },
+            { kernel: offlineKernel, sessionId: "offline" },
+          ).pipe(
+            Effect.provideService(ExecutionContext, {
+              deadline: Deadline.after(5_000),
+              journal,
+              events: { emit: () => Effect.void },
+              capture: { start: Effect.void, finish: Effect.void },
+            }),
+          ),
+        ),
+      ),
+    );
+  };
+  expect(await parse(JSON.stringify({ invoices: [], complete: true }))).toEqual(
+    Either.right({ invoices: [], complete: true }),
+  );
+  for (const body of ["", "{}", '{"invoices":[],"complete":"yes"}'])
+    expect(await parse(body)).toMatchObject({ _tag: "Left" });
+});
+
+it("selects old/new structural variants deterministically and rejects ambiguous/loading/unknown", () => {
+  expect(selectInvoiceLayout({ tables: 1, lists: 0, loading: false })).toBe("table");
+  expect(selectInvoiceLayout({ tables: 0, lists: 1, loading: false })).toBe("cards");
+  for (const [observation, reason] of [
+    [{ tables: 1, lists: 1, loading: false }, "ambiguous"],
+    [{ tables: 1, lists: 0, loading: true }, "loading"],
+    [{ tables: 0, lists: 0, loading: false }, "unsupported"],
+    [{ tables: 2, lists: 0, loading: false }, "identity_mismatch"],
+  ] as const)
+    expect(() => selectInvoiceLayout(observation)).toThrow(reason);
+});
+
+it("reacquires a destroyed observation context without replaying the auth-entry click", async () => {
+  let clicks = 0;
+  let reads = 0;
+  let url = "https://members.example.test/";
+  const controls = [{ tag: "input", type: "text" }];
+  const entry = {
+    filter: () => entry,
+    count: async () => 1,
+    getAttribute: async () => "/member/login",
+    click: async () => {
+      clicks++;
+      url = "https://members.example.test/member/login";
+    },
+  };
+  const form = {
+    getByLabel: () => ({ waitFor: async () => undefined }),
+    locator: () => ({
+      evaluateAll: async () => {
+        if (++reads === 1)
+          throw new Error("Execution context was destroyed, most likely because of a navigation");
+        return controls;
+      },
+    }),
+  };
+  const page = {
+    url: () => url,
+    getByRole: (role: string) => (role === "navigation" ? { getByRole: () => entry } : form),
+    waitForURL: async () => undefined,
+    waitForLoadState: async () => undefined,
+  };
+  const journal = await Effect.runPromise(makeEffectJournal);
+  const result = await Effect.runPromise(
+    Effect.scoped(
+      executeKernelOperation(
+        authEntry,
+        {},
+        {
+          sessionId: "fixture",
+          siteOrigin: "https://members.example.test",
+          kernel: {
+            browsers: {
+              playwright: {
+                execute: async (_session, body) => {
+                  const pending: unknown = new Script(
+                    `(async () => { ${body.code} })()`,
+                  ).runInNewContext({ page, URL });
+                  const result: unknown = await pending;
+                  return { success: true, result, stdout: "", stderr: "" };
+                },
+              },
+            },
+          },
+        },
+      ).pipe(
+        Effect.provideService(ExecutionContext, {
+          deadline: Deadline.after(2000),
+          journal,
+          events: { emit: () => Effect.void },
+          capture: { start: Effect.void, finish: Effect.void },
+        }),
+      ),
+    ),
+  );
+  expect(result).toMatchObject({ controls, coverage: "observed_login_form" });
+  expect(clicks).toBe(1);
+  expect(reads).toBe(2);
+});
+
+const runPureFiles = (entrypoint: string, sources: readonly (readonly [string, string])[]) =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const workspace = yield* createLocalWorkspace();
+        return yield* runLocalOperation({
+          workspace,
+          entrypoint,
+          sources,
+          input: {},
+          target: "pureFiles",
+        });
+      }),
+    ),
+  );
+
+/*
+ * Every skill reference, as the agent copies it into its workspace, and every import the workspace
+ * guide or a skill shows, must load against the SDK the local executor stages beside authored
+ * source. It fails when an example or the guidance names an import the executor cannot resolve.
+ */
+it("loads every reference and every documented import against the runtime the local executor ships", async () => {
+  const authoring = "typescript/authoring";
+  const skills = await Effect.runPromise(loadAuthoringSkills(authoring));
+  const guide = await Effect.runPromise(loadWorkspaceGuide(authoring));
+  const modules = new Map<string, string>();
+  // A reference names the repository's SDK paths; the workspace README maps them to the
+  // workspace's own, two levels above src/.
+  for (const name of new Set(skills.flatMap((skill) => Object.keys(skill.references ?? {}))))
+    modules.set(
+      `src/${name.replace(/\.ts$/u, ".mjs")}`,
+      stripTypeScriptTypes(await readFile(join(authoring, "examples", name), "utf8"), {
+        mode: "transform",
+      }).replaceAll('"../../src/', '"../../'),
+    );
+  const documents = [
+    ...guide.files.values(),
+    ...skills.map((skill) => {
+      if (typeof skill.content === "string") return skill.content;
+      if (skill.content instanceof Uint8Array) return new TextDecoder().decode(skill.content);
+      throw new Error(`Expected rendered text for skill ${skill.name}`);
+    }),
+  ];
+  for (const content of documents)
+    for (const [index, [, block]] of [
+      ...content.matchAll(/```(?:js|javascript|ts|typescript)?\n([\s\S]*?)```/gu),
+    ].entries()) {
+      // An import statement, over several lines when it lists its names that way.
+      const imports = [...(block ?? "").matchAll(/^import\s[^;]*?["'][^"']+["'];?/gmu)].map(
+        ([statement]) => statement,
+      );
+      if (imports.length > 0)
+        modules.set(`src/documented-${modules.size}-${index}.mjs`, imports.join("\n"));
+    }
+  expect([...modules.keys()].filter((path) => path.includes("documented-")).length).toBeGreaterThan(
+    0,
+  );
+  // The real local executor loads every module from one authored entrypoint, which finds the
+  // SDK at whichever path this layout resolves, so only the modules under test can fail.
+  const entrypoint = "src/load-every-import.mjs";
+  const entry = `import { Schema } from "effect";
+const sdk = await import("../../runtime/index.js").catch(() => import("../runtime/index.js"));
+const paths = ${JSON.stringify([...modules.keys()].map((path) => `./${path.slice("src/".length)}`))};
+export default sdk.defineOperation(
+  { input: Schema.Struct({}), output: Schema.Struct({ failed: Schema.Array(Schema.String) }) },
+  async () => {
+    const failed = [];
+    for (const path of paths) {
+      try {
+        await import(path);
+      } catch (error) {
+        failed.push(path + ": " + String(error?.message ?? error).split("\\n")[0]);
+      }
+    }
+    return { failed };
+  },
+);
+`;
+  const result = await runPureFiles(entrypoint, [...modules, [entrypoint, entry]]);
+  expect(result.output).toEqual({ failed: [] });
+}, 30_000);
+
+/*
+ * Before the executor staged authored source a level below the SDK, source in src/ reached the SDK
+ * and the dependency folder one level up, a nested module two levels up, and its working folder
+ * held package.json. Integrations saved that way keep running, against the same modules as the
+ * documented path, with relative file paths still read from the authored root.
+ */
+it("runs source that reaches the SDK one level up from src/, as saved integrations may", async () => {
+  const result = await runPureFiles("src/tool.mjs", [
+    [
+      "src/tool.mjs",
+      `import { Schema } from "effect";
+import * as dependency from "../node_modules/effect/dist/esm/index.js";
+import { readFileSync } from "node:fs";
+import * as documented from "../../runtime/index.js";
+import * as runtime from "../runtime/index.js";
+import * as browser from "../browser/index.js";
+import { nested } from "./lib/nested.mjs";
+export default runtime.defineOperation(
+  {
+    input: Schema.Struct({}),
+    output: Schema.Struct({ same: Schema.Boolean, note: Schema.String, type: Schema.String }),
+  },
+  async () => ({
+    same:
+      documented.defineOperation === runtime.defineOperation &&
+      browser.OperationFailure === runtime.OperationFailure &&
+      nested === runtime.defineOperation &&
+      dependency.Schema === Schema,
+    note: JSON.parse(readFileSync("src/note.json", "utf8")).note,
+    type: JSON.parse(readFileSync("package.json", "utf8")).type,
+  }),
+);`,
+    ],
+    ["src/lib/nested.mjs", `export { defineOperation as nested } from "../../runtime/index.js";`],
+    ["src/note.json", JSON.stringify({ note: "authored root" })],
+  ]);
+  expect(result.output).toEqual({ same: true, note: "authored root", type: "module" });
+}, 30_000);
+
+it("refuses authored files named like a folder the host stages beside them", async () => {
+  const operation = `import { Schema } from "effect";
+import { defineOperation } from "../../runtime/index.js";
+export default defineOperation({ input: Schema.Struct({}), output: Schema.Struct({}) }, async () => ({}));`;
+  for (const name of ["runtime", "browser", "privacy", "node_modules"]) {
+    const result = await runPureFiles("src/tool.mjs", [
+      ["src/tool.mjs", operation],
+      [name, "export {};"],
+    ]).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(result, name).toMatchObject({
+      message: expect.stringContaining(`Reviewed source cannot replace trusted SDK: ${name}`),
+    });
+  }
+}, 30_000);
