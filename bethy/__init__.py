@@ -1,0 +1,1 @@
+"""BETHY personal assistant."""

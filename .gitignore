@@ -3,6 +3,9 @@ store/
 *.db
 *.sqlite
 __pycache__/
+*.egg-info/
 .venv/
 node_modules/
 integrations/*/node_modules/
+data/
+sites.json

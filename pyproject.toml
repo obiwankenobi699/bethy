@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bethy"
+version = "0.1.0"
+description = "A personal WhatsApp assistant with browser based site access"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=43,<48",
+    "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
+    "mcp>=2,<3",
+    "playwright>=1.48,<2",
+    "python-dotenv>=1,<2",
+    "uvicorn>=0.30,<1",
+]
+
+[project.scripts]
+bethy = "bethy.main:run"
+bethy-credentials = "bethy.credentials:main"
+bethy-bridge = "bethy.bridge:main"
+bethy-registry = "bethy.registry:main"
+
+[tool.setuptools.packages.find]
+include = ["bethy*"]

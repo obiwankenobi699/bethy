@@ -1,0 +1,10 @@
+{
+  "college": {
+    "login_url": "https://portal.example.edu/login",
+    "username_selector": "input[name='username']",
+    "password_selector": "input[name='password']",
+    "submit_selector": "button[type='submit']",
+    "attendance_url": "https://portal.example.edu/attendance",
+    "attendance_selector": "#attendance"
+  }
+}
