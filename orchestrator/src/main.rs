@@ -3,6 +3,10 @@ use std::io::{self, BufRead, Write};
 
 #[derive(Deserialize)]
 struct Request {
+    /// Monotonically increasing correlation id sent by the Python client.
+    /// Absent for older clients; echoed back in the Plan when present.
+    #[serde(default)]
+    id: Option<u64>,
     text: String,
     sites: Vec<String>,
 }
@@ -23,6 +27,10 @@ struct Rule {
 
 #[derive(Serialize)]
 struct Plan {
+    /// Correlation id echoed from the Request, so the client can verify
+    /// this response belongs to the request it just sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
     action: &'static str,
     argument: String,
     decision: String,
@@ -50,6 +58,7 @@ fn decision(policy: &Policy, tool: &str, authority: Option<&str>, to: Option<&st
 }
 
 fn route(request: Request, policy: &Policy) -> Plan {
+    let request_id = request.id;
     let text = request.text.trim();
     let lower = text.to_lowercase();
     let (action, argument, tool) = if lower == "help" || lower == "?" {
@@ -108,6 +117,7 @@ fn route(request: Request, policy: &Policy) -> Plan {
         )
     };
     Plan {
+        id: request_id,
         action,
         argument,
         decision: if tool.is_empty() {
