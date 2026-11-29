@@ -1,159 +1,125 @@
-"""Prepare local BETHY dependencies, configuration, registry, and bridge."""
+"""BETHY setup: verify prerequisites, then run the named build steps.
+
+Usage (unchanged):
+    python scripts/setup.py [--bridge]
+    python scripts/setup.py --check     # dry-run: verify prerequisites only
+
+The step implementations live in scripts/build_steps.py; this file is
+the CLI and the step runner (S-08). Every step is named, the report at
+the end lists each step as ok / skipped / warning / failed, and a
+failure message names the step that failed. Required steps (Python
+environment, Rust router) abort setup when they fail; the Pomerado
+step is optional, so its failure is recorded as a warning and setup
+completes with a working core (B-20). All steps are idempotent:
+re-running setup preserves the existing .env — in particular
+BETHY_SECRET_KEY — plus sites.json and the bridge store.
+"""
 
 import argparse
-import base64
-import os
-import re
-import shutil
-import subprocess
 import sys
-import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-ROOT = Path(__file__).resolve().parents[1]
-FORK = ROOT / "services" / "whatsapp_bridge"
-BRIDGE_SOURCE = FORK / "whatsapp-bridge"
-BRIDGE_RUNTIME = ROOT / "data" / "bridge-runtime"
-POMERADO = ROOT / "services" / "site_mcp"
+import build_steps
 
 
-def run(*args: str, cwd: Path = ROOT) -> None:
-    subprocess.run(args, cwd=cwd, check=True)
+class Step:
+    """One named setup step. Optional steps warn instead of aborting."""
+
+    def __init__(self, name: str, action: Callable[[], object], optional: bool = False):
+        self.name = name
+        self.action = action
+        self.optional = optional
 
 
-def add_config(path: Path, values: dict[str, str]) -> None:
-    original = path.read_text() if path.exists() else (ROOT / ".env.example").read_text()
-    lines = original.splitlines()
-    names = {line.split("=", 1)[0] for line in lines if "=" in line}
-    for name, value in values.items():
-        for index, line in enumerate(lines):
-            if line.startswith(name + "=") and (not line.partition("=")[2]
-                    or line.endswith("/path/to/whatsapp-mcp/whatsapp-bridge/store/messages.db")
-                    or (name == "WHATSAPP_BRIDGE_DB" and line.partition("=")[2]
-                        == "data/bridge-runtime/store/messages.db")
-                    or (name == "WHATSAPP_BRIDGE_DB" and line.partition("=")[2]
-                        == str(BRIDGE_SOURCE / "store" / "messages.db"))):
-                lines[index] = f"{name}={value}"
-                break
+def _pomerado_action() -> tuple[str, str]:
+    status, detail = build_steps.prepare_pomerado()
+    return (status, detail)
+
+
+def build_plan(bridge: bool) -> list[Step]:
+    steps = [
+        Step("create-virtualenv", build_steps.create_virtualenv),
+        Step("install-python-package", build_steps.install_python_package),
+        Step("install-chromium", build_steps.install_chromium),
+        Step("build-router", build_steps.prepare_rust),
+        Step("build-pomerado", _pomerado_action, optional=True),
+    ]
+    if bridge:
+        steps.append(Step("build-bridge", build_steps.prepare_bridge))
+    steps.append(Step("write-config", lambda: build_steps.write_config(bridge)))
+    steps.append(Step("register-mcp-servers", build_steps.register_mcp_servers))
+    return steps
+
+
+def run_plan(steps: list[Step]) -> tuple[list[tuple[str, str, str]], str | None]:
+    """Run steps in order. Returns (report, failed_step_name).
+
+    report entries are (step name, status, detail) with status one of
+    "ok", "skipped", "warning", "failed". A required step's failure
+    stops the run; an optional step's failure becomes a warning and the
+    run continues.
+    """
+    report: list[tuple[str, str, str]] = []
+    for step in steps:
+        try:
+            result = step.action()
+        except Exception as error:
+            detail = f"{type(error).__name__}: {error}"
+            if step.optional:
+                report.append((step.name, "warning", f"failed, continuing without it — {detail}"))
+                continue
+            report.append((step.name, "failed", detail))
+            return report, step.name
+        if isinstance(result, tuple):
+            status, detail = result
+            report.append((step.name, status, detail))
         else:
-            if name not in names:
-                lines.append(f"{name}={value}")
-    path.write_text("\n".join(lines) + "\n")
-    path.chmod(0o600)
+            report.append((step.name, "ok", str(result)))
+    return report, None
 
 
-def prepare_rust() -> None:
-    manifest = ROOT / "router" / "Cargo.toml"
-    mise = shutil.which("mise")
-    if mise:
-        run(mise, "install", "rust@1.91.1")
-        run(mise, "exec", "rust@1.91.1", "--", "cargo", "build", "--release",
-            "--manifest-path", str(manifest))
-    else:
-        cargo = shutil.which("cargo")
-        if not cargo:
-            raise RuntimeError("Rust/Cargo is required to run BETHY")
-        run(cargo, "build", "--release", "--manifest-path", str(manifest))
+def print_report(report: list[tuple[str, str, str]]) -> None:
+    print("\nSetup steps:")
+    for name, status, detail in report:
+        print(f"  [{status}] {name} — {detail}")
 
 
-def prepare_bridge() -> None:
-    source = BRIDGE_SOURCE / "main.go"
-    if not source.is_file():
-        raise RuntimeError("Missing services/whatsapp_bridge/whatsapp-bridge/main.go")
-    old = 'serverAddr := fmt.Sprintf(":%d", port)'
-    new = 'serverAddr := fmt.Sprintf("127.0.0.1:%d", port)'
-    BRIDGE_RUNTIME.mkdir(parents=True, exist_ok=True)
-    version = re.search(r"(?m)^go (\d+\.\d+(?:\.\d+)?)$", (BRIDGE_SOURCE / "go.mod").read_text())
-    if version is None:
-        raise RuntimeError("Cannot determine the fork's Go version")
-    with tempfile.TemporaryDirectory(dir=ROOT / "data") as temporary:
-        build_dir = Path(temporary)
-        for source_file in (*BRIDGE_SOURCE.glob("*.go"), BRIDGE_SOURCE / "go.mod", BRIDGE_SOURCE / "go.sum"):
-            shutil.copy2(source_file, build_dir / source_file.name)
-        build_source = build_dir / "main.go"
-        build_code = build_source.read_text()
-        if old in build_code:
-            build_source.write_text(build_code.replace(old, new, 1))
-        elif new not in build_code:
-            raise RuntimeError("Bridge listen address changed upstream; review before building")
-        binary = str(BRIDGE_RUNTIME / "bethy-whatsapp-bridge")
-        mise = shutil.which("mise")
-        if mise:
-            run(mise, "install", "go@" + version.group(1))
-            run(mise, "exec", "go@" + version.group(1), "--", "go", "build", "-o",
-                binary, ".", cwd=build_dir)
-        else:
-            go = shutil.which("go")
-            if not go:
-                raise RuntimeError("Go is required to build the WhatsApp fork")
-            run(go, "build", "-o", binary, ".", cwd=build_dir)
-
-
-def prepare_pomerado() -> None:
-    mise = shutil.which("mise")
-    if not mise and not shutil.which("node"):
-        print("Pomerado skipped: Node 24.21+ is not installed")
-        return
-    if not mise:
-        version = subprocess.check_output(["node", "--version"], text=True).strip()
-        if not version.startswith("v24."):
-            print("Pomerado skipped: install Node 24.21+ or mise")
-            return
-    if not (POMERADO / "package.json").is_file():
-        raise RuntimeError("Missing services/site_mcp/package.json")
-    corepack_home = ROOT / "data" / "corepack"
-    corepack_home.mkdir(parents=True, exist_ok=True)
-    environment = dict(os.environ, COREPACK_HOME=str(corepack_home))
-    prefix = [mise, "exec", "node@24.21.0", "--"] if mise else []
-    for command in (("install", "--frozen-lockfile"), ("build",),
-                    ("exec", "playwright", "install", "chromium")):
-        subprocess.run([*prefix, "corepack", "pnpm", *command], cwd=POMERADO,
-                       env=environment, check=True)
-
-
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bridge", action="store_true", help="build the WhatsApp bridge service")
+    parser.add_argument("--bridge", action="store_true",
+                        help="build the WhatsApp bridge service")
+    parser.add_argument("--check", action="store_true",
+                        help="dry-run: verify prerequisites and mutate nothing")
     args = parser.parse_args()
-    venv = ROOT / ".venv"
-    uv = shutil.which("uv")
-    if uv:
-        if not (venv / "bin" / "python").exists():
-            run(uv, "venv", str(venv))
-        run(uv, "pip", "install", "--python", str(venv / "bin" / "python"), "-e", str(ROOT))
-    else:
-        if not (venv / "bin" / "python").exists():
-            run(sys.executable, "-m", "venv", str(venv))
-        run(str(venv / "bin" / "python"), "-m", "pip", "install", "-e", str(ROOT))
-    run(str(venv / "bin" / "python"), "-m", "playwright", "install", "chromium")
-    prepare_rust()
-    prepare_pomerado()
-    env_path = ROOT / ".env"
-    values = {"BETHY_SECRET_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode()}
-    if args.bridge:
-        prepare_bridge()
-        old_store = ROOT / "data" / "whatsapp-mcp" / "whatsapp-bridge" / "store"
-        new_store = BRIDGE_RUNTIME / "store"
-        if old_store.is_dir() and not new_store.exists():
-            shutil.copytree(old_store, new_store)
-        values["WHATSAPP_BRIDGE_DB"] = str(BRIDGE_RUNTIME / "store" / "messages.db")
-    add_config(env_path, values)
-    sites = ROOT / "sites.json"
-    if not sites.exists():
-        shutil.copyfile(ROOT / "sites.example.json", sites)
-        sites.chmod(0o600)
-    os.chdir(ROOT)
-    sys.path.insert(0, str(ROOT))
-    from bethy.mcp.registry import register_builtin, register_pomerado, sync_integrations
 
-    register_builtin(venv / "bin" / "python")
-    register_pomerado(POMERADO, ROOT / "integrations")
-    sync_integrations(ROOT / "integrations")
-    print("Setup complete. Fill ALLOWED_NUMBER and your site profile in .env and sites.json.")
+    problems = build_steps.check_prerequisites(bridge=args.bridge)
+    for warning in build_steps.prerequisite_warnings():
+        print(f"note: {warning}")
+    if problems:
+        for problem in problems:
+            print(f"prerequisite failed: {problem}")
+        print("Setup cannot continue; fix the prerequisites above and re-run.")
+        return 1
+    if args.check:
+        print("Prerequisites OK (Python, Rust toolchain"
+              + (", Go" if args.bridge else "") + "). Nothing was changed.")
+        return 0
+
+    report, failed = run_plan(build_plan(args.bridge))
+    print_report(report)
+    if failed is not None:
+        print(f"\nSetup failed at step '{failed}'. Fix the cause and re-run "
+              "setup; completed steps are idempotent and will be kept.")
+        return 1
+    print("\nSetup complete. Fill ALLOWED_NUMBER and your site profile in .env and sites.json.")
     if args.bridge:
-        print("Start the bridge from data/bridge-runtime, scan the WhatsApp QR code, then run .venv/bin/bethy-bridge.")
+        print("Start the bridge from data/bridge-runtime, scan the WhatsApp QR code, "
+              "then run .venv/bin/bethy-bridge.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
