@@ -4,9 +4,9 @@ from mcp.server import MCPServer
 
 from bethy.browser import read_attendance
 from bethy.config import load_settings, load_sites
-from bethy.credentials import get_login
-from bethy.db import Store
+from bethy.credentials import CredentialError, get_login
 from bethy.orchestrator import router
+from bethy.store import Store
 
 mcp = MCPServer("BETHY")
 
@@ -28,7 +28,12 @@ async def check_attendance(site: str) -> str:
     plan = await router.plan(f"check attendance {site}", list(sites))
     if plan["action"] != "attendance" or plan["argument"] != site or plan["decision"] != "ALLOW":
         return "Attendance access is blocked by policy."
-    login = get_login(Store(settings.data_dir), site, settings)
+    try:
+        login = get_login(Store(settings.data_dir), site, settings)
+    except CredentialError as error:
+        # Same actionable, secret-free message the WhatsApp path gives
+        # (B-12), instead of a raw cryptography traceback as a tool error.
+        return str(error)
     if login is None:
         return "No saved login for this site. Add it locally with bethy-credentials."
     return await read_attendance(sites[site], *login)
