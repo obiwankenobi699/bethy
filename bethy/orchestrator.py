@@ -8,32 +8,84 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BINARY = ROOT / "orchestrator" / "target" / "release" / "orchestrator"
+RESPONSE_TIMEOUT_SECONDS = 5
 
 
 class Router:
     def __init__(self) -> None:
         self.process: asyncio.subprocess.Process | None = None
         self.lock = asyncio.Lock()
+        self._next_id = 1
+
+    async def _spawn(self) -> None:
+        binary = Path(os.getenv("BETHY_ORCHESTRATOR_BIN", str(DEFAULT_BINARY)))
+        if not binary.is_file():
+            raise RuntimeError("Rust orchestrator missing; run python scripts/setup.py")
+        self.process = await asyncio.create_subprocess_exec(
+            str(binary), str(ROOT / "policy.yaml"),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+    async def _terminate(self) -> None:
+        """Kill the current router process, if any, and forget it.
+
+        Called before re-raising any protocol error so a late or corrupt
+        response can never be read as the next request's plan (B-01).
+        """
+        process, self.process = self.process, None
+        if process is None or process.returncode is not None:
+            return
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.wait()
+
+    async def close(self) -> None:
+        async with self.lock:
+            await self._terminate()
 
     async def plan(self, text: str, sites: list[str]) -> dict[str, str]:
         async with self.lock:
             if self.process is None or self.process.returncode is not None:
-                binary = Path(os.getenv("BETHY_ORCHESTRATOR_BIN", str(DEFAULT_BINARY)))
-                if not binary.is_file():
-                    raise RuntimeError("Rust orchestrator missing; run python scripts/setup.py")
-                self.process = await asyncio.create_subprocess_exec(
-                    str(binary), str(ROOT / "policy.yaml"),
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
+                await self._spawn()
+            assert self.process is not None
             assert self.process.stdin is not None and self.process.stdout is not None
-            self.process.stdin.write((json.dumps({"text": text, "sites": sites}) + "\n").encode())
-            await self.process.stdin.drain()
-            line = await asyncio.wait_for(self.process.stdout.readline(), timeout=5)
+            request_id = self._next_id
+            self._next_id += 1
+            request = {"id": request_id, "text": text, "sites": sites}
+            try:
+                self.process.stdin.write((json.dumps(request) + "\n").encode())
+                await self.process.stdin.drain()
+                line = await asyncio.wait_for(
+                    self.process.stdout.readline(),
+                    timeout=RESPONSE_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                await self._terminate()
+                raise
             if not line:
+                await self._terminate()
                 raise RuntimeError("Rust orchestrator exited unexpectedly")
-            return json.loads(line)
+            try:
+                plan = json.loads(line)
+            except (ValueError, UnicodeDecodeError) as error:
+                await self._terminate()
+                raise RuntimeError("Rust orchestrator sent an invalid response") from error
+            if not isinstance(plan, dict) or plan.get("id") != request_id:
+                await self._terminate()
+                raise RuntimeError(
+                    "Rust orchestrator response does not match the request; "
+                    "the router was restarted"
+                )
+            plan.pop("id", None)
+            return plan
 
 
 router = Router()
