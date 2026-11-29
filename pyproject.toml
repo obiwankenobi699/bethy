@@ -25,3 +25,6 @@ bethy-registry = "bethy.mcp.registry:main"
 
 [tool.setuptools.packages.find]
 include = ["bethy*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
