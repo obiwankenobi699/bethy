@@ -162,5 +162,7 @@ def test_agent_surfaces_the_credential_error_message(monkeypatch, store: Store):
 
     monkeypatch.setattr(agent, "router", FakeRouter())
     monkeypatch.setattr(agent, "get_login", broken_get_login)
-    reply = asyncio.run(agent.handle("check attendance college", {}, store))
+    reply = asyncio.run(
+        agent.handle("check attendance college", {"college": object()}, store)
+    )
     assert reply == "The saved login for college could not be decrypted."

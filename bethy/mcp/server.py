@@ -2,7 +2,7 @@
 
 from mcp.server import MCPServer
 
-from bethy.browser import read_attendance
+from bethy.browser import AttendanceError, read_attendance
 from bethy.config import load_settings, load_sites
 from bethy.credentials import CredentialError, get_login
 from bethy.orchestrator import router
@@ -36,7 +36,12 @@ async def check_attendance(site: str) -> str:
         return str(error)
     if login is None:
         return "No saved login for this site. Add it locally with bethy-credentials."
-    return await read_attendance(sites[site], *login)
+    try:
+        return await read_attendance(sites[site], *login)
+    except AttendanceError as error:
+        # Same diagnosable, secret-free message the WhatsApp path
+        # gives (B-08), instead of a raw Playwright tool error.
+        return str(error)
 
 
 @mcp.tool()

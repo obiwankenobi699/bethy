@@ -2,7 +2,7 @@
 
 import re
 
-from bethy.browser import read_attendance
+from bethy.browser import AttendanceError, read_attendance
 from bethy.config import Site
 from bethy.credentials import CredentialError, get_login
 from bethy.orchestrator import router
@@ -42,6 +42,8 @@ async def handle(text: str, sites: dict[str, Site], store: Store) -> str:
     if action != "attendance":
         raise ValueError(f"Unknown orchestrator action: {action}")
     name = argument
+    if name not in sites:
+        return f"No site profile named {name}. Configure it in sites.json first."
     try:
         login = get_login(store, name)
     except CredentialError as error:
@@ -50,5 +52,11 @@ async def handle(text: str, sites: dict[str, Site], store: Store) -> str:
         return str(error)
     if login is None:
         return f"No saved login for {name}. Add it locally with: bethy-credentials set {name}"
-    result = await read_attendance(sites[name], *login)
+    try:
+        result = await read_attendance(sites[name], *login)
+    except AttendanceError as error:
+        # Diagnosable failure (login failed / not found / timeout),
+        # already secret-free; surface it instead of the generic
+        # transport failure reply (B-08).
+        return str(error)
     return f"Attendance at {name}:\n{result}" if result else f"No attendance text found for {name}."
