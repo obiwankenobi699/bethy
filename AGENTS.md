@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-BETHY's Python package is in `bethy/`. `main.py` serves Meta webhooks, `bridge.py` connects to the separate Go WhatsApp bridge, `browser.py` reads configured sites, and `credentials.py` manages encrypted logins. `README.md` documents setup; `sites.example.json` is the site profile template. `REPORT_AND_HERMES_VERDICT.md` and `policy.yaml` contain earlier design notes, not active runtime rules.
+BETHY's Python package is in `bethy/`. `main.py` serves Meta webhooks, `bridge.py` connects to the separate Go WhatsApp bridge, `browser.py` reads configured sites, and `credentials.py` manages encrypted logins. `README.md` documents setup; `sites.example.json` is the site profile template. `REPORT_AND_HERMES_VERDICT.md` contains earlier design notes. `policy.yaml` is different: it contains active runtime rules, loaded by the Rust router at startup — edit it as live security policy, not documentation.
 
 ## Build, Test, and Development Commands
 
