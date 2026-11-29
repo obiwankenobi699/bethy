@@ -1,9 +1,25 @@
+# BETHY policy — ACTIVE runtime rules.
+#
+# This file is loaded by the Rust router (orchestrator/) at startup and
+# decides whether a routed action may execute. It is not design notes.
+#
+# The router only ever emits these tool labels:
+#   notes.remember, notes.recall, notes.forget   (memory commands)
+#   browser.read                                 (attendance lookup)
+# Actions with no tool label (help, and plain replies) are always ALLOW
+# in the router and need no rule here.
+#
+# A rule for a tool the router never emits cannot fire and must not be
+# listed: it advertises protection the system does not have. Earlier
+# versions of this file listed reminders.*, pomerado.*, whatsapp.send
+# and payments.* rules — none of those tools exist in the router, and
+# no code path gated WhatsApp sends — so they were removed. If a new
+# tool is wired into the router, add its rule in the same change.
+#
+# default is ASK: an emitted tool with no matching ALLOW rule requires
+# approval, and because no approval flow is implemented yet, it does
+# not execute.
 default: ASK
 rules:
-  - {tool: "reminders.*", action: ALLOW}
   - {tool: "notes.*", action: ALLOW}
   - {tool: "browser.read", action: ALLOW}
-  - {tool: "pomerado.*", authority: read, action: ALLOW}
-  - {tool: "pomerado.*", authority: write, action: ASK}
-  - {tool: "whatsapp.send", to: not_owner, action: ASK}
-  - {tool: "payments.*", action: DENY}
