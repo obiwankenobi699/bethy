@@ -9,9 +9,9 @@ from pathlib import Path
 
 import httpx
 
-from bethy.agent import handle
 from bethy.config import Settings, load_settings, load_sites
 from bethy.db import Store
+from bethy.transports.pipeline import MESSAGE_LIMIT, handle_incoming, send_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -32,14 +32,30 @@ def read_messages(
         ).fetchall()
 
 
+_client: httpx.AsyncClient | None = None
+
+
+def _shared_client() -> httpx.AsyncClient:
+    """One HTTP client for all sends (B-33), created lazily on the
+    bridge's event loop."""
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(timeout=20)
+    return _client
+
+
 async def send(text: str, settings: Settings | None = None) -> None:
     settings = settings if settings is not None else load_settings()
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(
+
+    async def _post() -> httpx.Response:
+        response = await _shared_client().post(
             settings.bridge_url.rstrip("/") + "/api/send",
-            json={"recipient": settings.allowed_number, "message": text[:4000]},
+            json={"recipient": settings.allowed_number, "message": text[:MESSAGE_LIMIT]},
         )
         response.raise_for_status()
+        return response
+
+    await send_with_retry(_post)
 
 
 async def run_bridge() -> None:
@@ -51,27 +67,36 @@ async def run_bridge() -> None:
     with closing(sqlite3.connect(f"file:{settings.bridge_db.resolve()}?mode=ro", uri=True)) as db:
         cursor = db.execute("SELECT coalesce(max(rowid), 0) FROM messages").fetchone()[0]
     logger.info("Listening for new owner messages after row %s", cursor)
+
+    async def send_reply(reply: str) -> None:
+        await send(reply, settings)
+
     while True:
         try:
-            rows = read_messages(cursor, started_at, settings.bridge_db)
+            # The poll query is synchronous SQLite I/O; keep it off the
+            # event loop (B-18). Rows are then processed strictly in
+            # order, one at a time, as before — that sequential
+            # guarantee is intentional (message ordering).
+            rows = await asyncio.to_thread(
+                read_messages, cursor, started_at, settings.bridge_db
+            )
             for rowid, message_id, chat_jid, sender, text in rows:
                 cursor = rowid
-                number = sender.split("@")[0].split(":")[0]
-                if (number != settings.allowed_number or "@g.us" in chat_jid
-                        or not message_id or not text or not store.claim_message(message_id)):
+                if "@g.us" in chat_jid:
                     continue
-                status = "done"
-                try:
-                    await send(await handle(text, sites, store), settings)
-                except Exception:
-                    status = "failed"
-                    logger.exception("Message processing failed for id %s", message_id)
-                    try:
-                        await send("I could not complete that request. Check the server logs and site profile.", settings)
-                    except Exception:
-                        logger.exception("Could not send error response")
-                finally:
-                    store.finish_message(message_id, status)
+                # Owner check, dedupe claim/finish, dispatch and reply
+                # run in the shared pipeline — the same code the Cloud
+                # API transport runs.
+                number = sender.split("@")[0].split(":")[0]
+                await handle_incoming(
+                    store=store,
+                    sites=sites,
+                    message_id=message_id,
+                    sender_number=number,
+                    text=text,
+                    allowed_number=settings.allowed_number,
+                    send=send_reply,
+                )
         except (OSError, sqlite3.Error, httpx.HTTPError):
             logger.exception("Bridge unavailable; retrying")
         await asyncio.sleep(1.5)

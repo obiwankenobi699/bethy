@@ -6,9 +6,9 @@ import uvicorn
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
-from bethy.agent import handle
 from bethy.config import Settings, load_settings, load_sites
 from bethy.db import Store
+from bethy.transports.pipeline import handle_incoming
 from bethy.whatsapp import incoming_texts, send_text, valid_signature
 
 logger = logging.getLogger(__name__)
@@ -48,21 +48,22 @@ def verify_webhook(
     return PlainTextResponse(challenge)
 
 
-async def process(message_id: str, text: str) -> None:
+async def process(message_id: str, sender: str, text: str) -> None:
+    """Run one webhook message through the shared pipeline."""
     settings = current_settings()
-    status = "done"
-    try:
-        reply = await handle(text, app.state.sites, app.state.store)
+
+    async def send(reply: str) -> None:
         await send_text(settings, reply)
-    except Exception:
-        status = "failed"
-        logger.exception("Message processing failed for id %s", message_id)
-        try:
-            await send_text(settings, "I could not complete that request. Check the server logs and site profile.")
-        except Exception:
-            logger.exception("Could not send error response for id %s", message_id)
-    finally:
-        app.state.store.finish_message(message_id, status)
+
+    await handle_incoming(
+        store=app.state.store,
+        sites=app.state.sites,
+        message_id=message_id,
+        sender_number=sender.lstrip("+"),
+        text=text,
+        allowed_number=settings.allowed_number,
+        send=send,
+    )
 
 
 @app.post("/webhook")
@@ -72,11 +73,11 @@ async def receive_webhook(request: Request, background: BackgroundTasks) -> dict
     if not valid_signature(body, request.headers.get("X-Hub-Signature-256", ""), settings.app_secret):
         raise HTTPException(status_code=403)
     payload = await request.json()
+    # Owner check, dedupe claim/finish, dispatch and reply all happen
+    # in the shared pipeline (bethy.transports.pipeline), in the
+    # background task — the same code the bridge transport runs.
     for message_id, sender, text in incoming_texts(payload):
-        if sender.lstrip("+") != settings.allowed_number or not message_id or not text:
-            continue
-        if app.state.store.claim_message(message_id):
-            background.add_task(process, message_id, text)
+        background.add_task(process, message_id, sender, text)
     return {"received": True}
 
 

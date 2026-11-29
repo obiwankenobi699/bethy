@@ -51,7 +51,22 @@ class Router:
         async with self.lock:
             await self._terminate()
 
+    async def decision_for(self, tool: str) -> str:
+        """Return the policy decision (ALLOW/ASK/DENY) for a tool label.
+
+        For structured callers that already know the action (the MCP
+        tools, via bethy.agent.handle_action): the request carries the
+        tool label instead of chat text, and the router answers with
+        the decision alone — no synthetic message is routed or
+        re-parsed (B-14).
+        """
+        plan = await self._exchange({"tool": tool})
+        return plan["decision"]
+
     async def plan(self, text: str, sites: list[str]) -> dict[str, str]:
+        return await self._exchange({"text": text, "sites": sites})
+
+    async def _exchange(self, fields: dict) -> dict[str, str]:
         async with self.lock:
             if self.process is None or self.process.returncode is not None:
                 await self._spawn()
@@ -59,7 +74,7 @@ class Router:
             assert self.process.stdin is not None and self.process.stdout is not None
             request_id = self._next_id
             self._next_id += 1
-            request = {"id": request_id, "text": text, "sites": sites}
+            request = {"id": request_id, **fields}
             try:
                 self.process.stdin.write((json.dumps(request) + "\n").encode())
                 await self.process.stdin.drain()

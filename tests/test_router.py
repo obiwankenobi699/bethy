@@ -130,6 +130,21 @@ def test_invalid_json_is_rejected_and_process_restarted():
     assert router.process is None
 
 
+def test_decision_for_sends_the_tool_label_not_chat_text():
+    # Structured callers (MCP, via agent.handle_action) ask for a
+    # tool's policy decision directly; no chat text is routed (B-14).
+    def responder(request):
+        assert request["tool"] == "browser.read"
+        assert "text" not in request
+        return {"id": request["id"], "action": "", "argument": "",
+                "decision": "ALLOW"}
+
+    process = FakeProcess(responder)
+    router = _router_with(process)
+    assert asyncio.run(router.decision_for("browser.read")) == "ALLOW"
+    assert process.requests[0]["tool"] == "browser.read"
+
+
 def test_timeout_restarts_process_so_next_plan_is_not_desynced(monkeypatch):
     import bethy.orchestrator as orchestrator
 

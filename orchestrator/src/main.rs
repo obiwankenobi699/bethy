@@ -7,8 +7,17 @@ struct Request {
     /// Absent for older clients; echoed back in the Plan when present.
     #[serde(default)]
     id: Option<u64>,
+    /// Chat text to route. Absent when `tool` is given instead.
+    #[serde(default)]
     text: String,
+    #[serde(default)]
     sites: Vec<String>,
+    /// A policy tool label to decide, without routing any text.
+    /// Structured callers (MCP tools, via the Python dispatch) already
+    /// know the action; they ask for its policy decision directly
+    /// instead of fabricating chat text to be re-parsed (B-14).
+    #[serde(default)]
+    tool: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +101,15 @@ fn matching_sites<'a>(lower: &str, sites: &'a [String]) -> Vec<&'a String> {
 
 fn route(request: Request, policy: &Policy) -> Plan {
     let request_id = request.id;
+    if let Some(tool) = &request.tool {
+        // Decision-only request: no text is routed, no action chosen.
+        return Plan {
+            id: request_id,
+            action: "",
+            argument: String::new(),
+            decision: decision(policy, tool),
+        };
+    }
     let text = request.text.trim();
     let lower = text.to_lowercase();
     let (action, argument, tool) = if lower == "help" || lower == "?" {
@@ -220,6 +238,7 @@ mod tests {
                 id: None,
                 text: text.to_owned(),
                 sites: sites.iter().map(|site| site.to_string()).collect(),
+                tool: None,
             },
             &policy(),
         )
@@ -323,6 +342,35 @@ mod tests {
         let plan = plan("forget #12", &[]);
         assert_eq!(plan.action, "forget");
         assert_eq!(plan.argument, "12");
+    }
+
+    #[test]
+    fn tool_only_request_returns_the_decision_alone() {
+        // Structured callers ask for a tool's decision without routing
+        // any chat text (B-14).
+        let plan = route(
+            Request {
+                id: Some(7),
+                text: String::new(),
+                sites: Vec::new(),
+                tool: Some("browser.read".to_owned()),
+            },
+            &policy(),
+        );
+        assert_eq!(plan.id, Some(7));
+        assert_eq!(plan.action, "");
+        assert_eq!(plan.decision, "ALLOW");
+
+        let plan = route(
+            Request {
+                id: None,
+                text: String::new(),
+                sites: Vec::new(),
+                tool: Some("unknown.tool".to_owned()),
+            },
+            &policy(),
+        );
+        assert_eq!(plan.decision, "ASK");
     }
 
     #[test]
