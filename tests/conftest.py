@@ -1,8 +1,9 @@
 """Shared fixtures for the BETHY test suite.
 
-The credential tests need a valid Fernet key in the environment *before*
-``bethy.config`` is imported, because settings are built at import time.
-Set it here, at conftest import, before any test module imports bethy code.
+The credential tests need a valid Fernet key in the environment before
+any test exercises ``bethy.credentials.cipher()``, which loads settings
+explicitly at call time via ``bethy.config.load_settings()``. Set it
+here, at conftest import, before any test module imports bethy code.
 """
 
 import os
