@@ -2,31 +2,59 @@
 
 ## Project Structure & Module Organization
 
-BETHY's Python package is in `bethy/`. `main.py` serves Meta webhooks, `bridge.py` connects to the separate Go WhatsApp bridge, `browser.py` reads configured sites, and `credentials.py` manages encrypted logins. `README.md` documents setup; `sites.example.json` is the site profile template. `REPORT_AND_HERMES_VERDICT.md` and `policy.yaml` contain earlier design notes, not active runtime rules.
+`docs/ARCHITECTURE.md` is the single source of truth for how the system works; read it before changing behaviour. This file is the contributor guide.
+
+BETHY's Python package is in `bethy/`:
+
+- `transports/cloud_api.py` — Meta Cloud API webhook transport (FastAPI app, signature checks, sending).
+- `transports/bridge_reader.py` — reader for the separate Go WhatsApp bridge (personal linked account).
+- `transports/pipeline.py` — the one pipeline both transports share: owner check → dedupe claim → dispatch → reply → finish claim.
+- `dispatch.py` — the one dispatch path; executes routed actions. MCP tools enter through `handle_action()`, never by fabricating chat text.
+- `policy_client.py` — client for the Rust router: persistent subprocess, JSON-lines protocol with request IDs.
+- `config.py` — `Settings`/`load_settings()` and site profiles (`load_sites()`). No import-time configuration.
+- `store/` — SQLite persistence package (`database.py`, `credentials_store.py`, `message_log.py`, `memories.py`) behind the `Store` facade.
+- `credentials.py` — Fernet-encrypted site logins; failures are typed `CredentialError`s with secret-free messages.
+- `attendance.py` — Playwright login + attendance read; failures are typed `AttendanceError`s.
+- `mcp/server.py` — stdio MCP tools (`list_sites`, `check_attendance`, `recall_memory`); `mcp/registry.py` — the local MCP server catalog.
+
+The old flat module names (`bethy/main.py`, `bethy/whatsapp.py`, `bethy/bridge.py`, `bethy/agent.py`, `bethy/orchestrator.py`, `bethy/browser.py`, `bethy/db.py`) remain only as compatibility import shims — put new code in the canonical modules above.
+
+`router/` holds the Rust router (crate and binary `bethy-router`): `src/routing.rs` is the command grammar, `src/policy.rs` the policy engine, `src/main.rs` the stdio loop. `policy.yaml` is **active runtime policy** loaded by the router at startup — edit it as live security policy, never as documentation, and only reference tool labels the router actually emits (`memory.*`, `attendance.read`). `README.md` is the user manual. `docs/history/2026-11-26-hermes-design-study.md` is a superseded design study kept as history — do not treat it as current architecture. `sites.example.json` is the site profile template. There is no dashboard or web UI.
 
 ## Build, Test, and Development Commands
 
-Install and run the current package with:
+Setup is one command, run from the repository root:
 
-- `cp .env.example .env` — create local configuration; fill in the owner number and the selected WhatsApp transport.
-- `pip install -e .` — install the package in editable mode.
-- `python -m playwright install chromium` — install the headless browser.
-- `python -m bethy.main` — run the Cloud API webhook, or `bethy-bridge` for the personal account bridge.
+- `python scripts/setup.py --bridge` — full setup including the personal bridge (omit `--bridge` for Cloud API only). It checks prerequisites first, then runs the named steps in `scripts/build_steps.py` (virtualenv, Python package, Chromium, Rust router build, Pomerado, config, MCP registration) with a per-step report.
+- `python scripts/setup.py --check` — dry-run: verify prerequisites only, change nothing.
+- To build the router by hand instead: `cargo build --release --manifest-path router/Cargo.toml` (binary: `router/target/release/bethy-router`).
 
-Python 3.11+ is required. The personal account transport also needs the separate Go bridge.
+Run the services through the console scripts (names are stable; targets live in `pyproject.toml`):
+
+- `.venv/bin/bethy` — Cloud API webhook server.
+- `.venv/bin/bethy-bridge` — personal bridge reader.
+- `.venv/bin/bethy-credentials set <site>` — store a site login locally.
+- `.venv/bin/bethy-registry list|export|sync|add|remove` — inspect or update the MCP catalog (`list`/`export` are pure reads).
+
+Python 3.11+ is required. The personal account transport also needs the Go bridge, built by setup into `data/bridge-runtime/`.
 
 ## Coding Style & Naming Conventions
 
-Use small Python modules with lowercase `snake_case` filenames and functions, such as `bethy/whatsapp.py`. Use four-space indentation, type hints for interfaces, and plain Python plus official SDKs. No formatter or linter is configured yet, so follow standard Python conventions.
+Use small Python modules with lowercase `snake_case` filenames and functions, such as `bethy/dispatch.py`. Use four-space indentation, type hints for interfaces, and plain Python plus official SDKs. No formatter or linter is configured, so follow standard Python conventions. One canonical name per user operation at every layer (`memory.remember` / `memory.recall` / `memory.forget` / `attendance.check`, policy label `attendance.read`) — do not introduce per-layer synonyms.
 
 ## Testing Guidelines
 
-Place future tests under `tests/` with `test_*.py` names. Prioritize webhook signature checks, sender allowlisting, message deduplication, encrypted credential handling, and site profile validation. No test framework, test command, or coverage threshold is configured yet.
+Tests live under `tests/` with `test_*.py` names and run with pytest (configured in `pyproject.toml`):
+
+- `python -m pytest` — full suite, from the repository root with the virtualenv active.
+- Rust unit tests: `cargo test` in `router/`.
+
+Priorities: webhook signature checks, sender allowlisting, message deduplication lifecycle, encrypted credential handling, and site profile validation — plus the router protocol, dispatch, policy truth (`tests/test_policy.py` fails if `policy.yaml` names a tool the router never emits), the shared pipeline, registry, setup/updater safety, and rename/shim guarantees. Attendance tests fake Playwright; no test touches a real portal. Keep the suite green; a rename is not done until `tests/test_renames.py` passes.
 
 ## Commit & Pull Request Guidelines
 
-Recent commit subjects use short imperative phrases, such as `Add policy rules for tool actions`. Keep changes focused and describe behavior, verification, and any linked issue in pull requests. Include a screenshot or demo for dashboard changes. Do not commit `.env`, SQLite databases, WhatsApp session data, or bridge `store/` files.
+Recent commit subjects use short imperative phrases, such as `Add policy rules for tool actions`. Keep changes focused and describe behavior, verification, and any linked issue in pull requests. Do not commit `.env`, SQLite databases, WhatsApp session data, or bridge `store/` files.
 
 ## Security & Configuration
 
-Treat web content and messages from non-allowlisted senders as untrusted. Keep credentials out of chat and memory notes; store them through `bethy-credentials` with a key kept outside SQLite. The runtime only reads attendance and sends replies to `ALLOWED_NUMBER`. Keep the personal bridge's unauthenticated REST port private, and use a dedicated WhatsApp number during development.
+Treat web content and messages from non-allowlisted senders as untrusted. Keep credentials out of chat and memory notes; store them through `bethy-credentials` with the key (`BETHY_SECRET_KEY` in `.env`) kept outside SQLite, and never put a secret in an error message — raise the typed errors (`CredentialError`, `AttendanceError`) instead. Memories are stored in plaintext; the dispatch keyword check is a heuristic, not a guarantee. The runtime only reads attendance and sends replies to `ALLOWED_NUMBER`. Keep the personal bridge's unauthenticated REST port on localhost, and use a dedicated WhatsApp number during development.

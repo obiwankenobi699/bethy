@@ -1,14 +1,24 @@
-"""Local configuration and trusted browser site profiles."""
+"""Local configuration and trusted browser site profiles.
+
+Settings are loaded explicitly with load_settings(): importing this
+module has no side effects — no .env read and no environment snapshot —
+so entry points and tests decide when configuration is read (B-11).
+The module-level ``settings`` name still resolves for backwards
+compatibility, but lazily, on first access; new code must call
+load_settings() and pass the result in.
+"""
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-load_dotenv()
+#: The repository checkout root. Relative configuration paths are
+#: resolved against it, never against the caller's working directory.
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass(frozen=True)
@@ -83,4 +93,54 @@ class Settings:
             raise ValueError("WHATSAPP_BRIDGE_URL must be a local HTTP address")
 
 
-settings = Settings.from_env()
+def _resolve_against_repo_root(path: Path) -> Path:
+    return path if path.is_absolute() else REPO_ROOT / path
+
+
+def load_settings() -> Settings:
+    """Read the .env file and build Settings from the environment.
+
+    The .env at the repository root is preferred, so running an entry
+    point from another working directory behaves the same as running
+    it from the checkout; otherwise python-dotenv's usual discovery
+    applies. Relative data, sites and bridge-database paths are then
+    resolved against the repository root, not the caller's CWD —
+    previously, whichever directory a command happened to be run from
+    silently decided which .env, database and registry were used
+    (B-11). Environment variable names, defaults and the .env /
+    sites.json formats are unchanged.
+    """
+    repo_env = REPO_ROOT / ".env"
+    if repo_env.is_file():
+        load_dotenv(repo_env)
+    else:
+        load_dotenv()
+    settings = Settings.from_env()
+    return replace(
+        settings,
+        data_dir=_resolve_against_repo_root(settings.data_dir),
+        sites_file=_resolve_against_repo_root(settings.sites_file),
+        bridge_db=(
+            settings.bridge_db
+            if str(settings.bridge_db) in {"", "."}
+            else _resolve_against_repo_root(settings.bridge_db)
+        ),
+    )
+
+
+_cached_settings: Settings | None = None
+
+
+def __getattr__(name: str) -> Settings:
+    """Backwards-compatible lazy ``settings`` accessor.
+
+    ``from bethy.config import settings`` keeps working, but the object
+    is built on first access — not at import time — and cached. New
+    code should call load_settings() explicitly instead.
+    """
+    if name == "settings":
+        global _cached_settings
+        if _cached_settings is None:
+            _cached_settings = load_settings()
+        return _cached_settings
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
