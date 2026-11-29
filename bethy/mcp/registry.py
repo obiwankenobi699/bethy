@@ -1,12 +1,43 @@
-"""Local catalog of MCP servers BETHY can launch on demand."""
+"""Local catalog of MCP servers BETHY can launch on demand.
+
+Correctness rules (B-15, B-31, B-32):
+
+- ``list`` and ``export`` are pure reads. Only ``sync`` (and
+  ``add``/``remove``) ever write the registry. Earlier, asking to
+  *list* the catalog silently re-synced it first — a read with side
+  effects, run against a CWD-relative integrations folder.
+- Paths resolve from the repository root, never the caller's CWD.
+- ``sync`` reconciles: integrations deleted from disk lose their
+  registry entries, and sync never overwrites an entry it does not
+  manage (a manually added server of the same name survives).
+- ``export`` preserves every stored field (transport, requires_env,
+  source, tools) — dropping requires_env used to lose Pomerado's
+  OPENAI_API_KEY requirement.
+- A corrupt registry file is recovered from the ``.bak`` copy kept by
+  the writer, or reported with an actionable error — never a raw
+  JSON traceback.
+- When neither mise nor node is on PATH, sync registers nothing
+  instead of a phantom ``node`` command that cannot run.
+"""
 
 import argparse
 import json
+import logging
 import os
 import shutil
+import sys
 from pathlib import Path
 
-from bethy.config import Settings, load_settings
+from bethy.config import REPO_ROOT, Settings, load_settings
+
+logger = logging.getLogger(__name__)
+
+#: Value of the ``source`` field on entries sync_integrations manages.
+SYNC_SOURCE = "pomerado"
+
+
+class RegistryError(RuntimeError):
+    """The registry file is unreadable and could not be recovered."""
 
 
 def registry_path(settings: Settings | None = None) -> Path:
@@ -14,16 +45,57 @@ def registry_path(settings: Settings | None = None) -> Path:
     return settings.data_dir / "mcp_registry.json"
 
 
+def _backup_path(path: Path) -> Path:
+    return path.with_name(path.name + ".bak")
+
+
+def _parse_registry(text: str, origin: Path) -> dict:
+    try:
+        registry = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise RegistryError(f"{origin} is not valid JSON ({error})") from error
+    if not isinstance(registry, dict) or not isinstance(
+        registry.get("servers", {}), dict
+    ):
+        raise RegistryError(f"{origin} does not have the expected registry shape")
+    registry.setdefault("servers", {})
+    return registry
+
+
 def read_registry(settings: Settings | None = None) -> dict:
     path = registry_path(settings)
     if not path.exists():
         return {"servers": {}}
-    return json.loads(path.read_text())
+    try:
+        return _parse_registry(path.read_text(), path)
+    except RegistryError as error:
+        backup = _backup_path(path)
+        if backup.is_file():
+            try:
+                registry = _parse_registry(backup.read_text(), backup)
+            except RegistryError:
+                registry = None
+            if registry is not None:
+                logger.warning(
+                    "Registry %s was corrupt; recovered from %s", path, backup
+                )
+                shutil.copyfile(backup, path)
+                return registry
+        raise RegistryError(
+            f"{error}. Fix the file, restore it from {_backup_path(path)}, "
+            "or delete it and re-run `bethy-registry sync`."
+        ) from error
 
 
 def write_registry(registry: dict, settings: Settings | None = None) -> None:
     path = registry_path(settings)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_file():
+        # Keep the last good state as the recovery copy (see
+        # read_registry) before replacing it.
+        backup = _backup_path(path)
+        shutil.copyfile(path, backup)
+        os.chmod(backup, 0o600)
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(registry, indent=2) + "\n")
     os.chmod(temporary, 0o600)
@@ -62,28 +134,91 @@ def register_pomerado(source: Path, root: Path, settings: Settings | None = None
     return True
 
 
+def _node_runtime() -> tuple[str | None, list[str], str | None]:
+    """Resolve how to run a Node launcher: (command, prefix_args, node_arg).
+
+    Returns (None, [], None) when neither mise nor node is available —
+    callers must skip registration rather than record a phantom
+    ``node`` command (B-32).
+    """
+    mise = shutil.which("mise")
+    node = shutil.which("node")
+    if mise:
+        return mise, ["exec", "node@24.21.0", "--"], node or "node"
+    if node:
+        return node, [], node
+    return None, [], None
+
+
 def sync_integrations(root: Path, settings: Settings | None = None) -> list[str]:
-    """Add published Pomerado integrations from the local integrations folder."""
+    """Reconcile the registry with the local integrations folder.
+
+    Adds/updates entries for integrations present on disk, removes
+    sync-managed entries whose integration was deleted, and leaves
+    entries it does not manage (built-in, Pomerado launcher, manually
+    added) untouched. Returns the names registered from disk.
+    """
     registry = read_registry(settings)
     servers = registry.setdefault("servers", {})
     found = []
-    mise = shutil.which("mise")
-    node = shutil.which("node") or "node"
-    if root.is_dir():
+    command, prefix_args, node_arg = _node_runtime()
+    if root.is_dir() and command is not None:
         for launcher in sorted(root.glob("*/mcp.mjs")):
             name = launcher.parent.name
             if not name.isidentifier() or not (launcher.parent / "mcp.json").is_file():
                 continue
+            existing = servers.get(name)
+            if existing is not None and existing.get("source") != SYNC_SOURCE:
+                # A manually registered server with this name: sync
+                # does not overwrite entries it does not manage.
+                logger.warning(
+                    "Skipping integration %s: a manually registered "
+                    "server already uses that name",
+                    name,
+                )
+                continue
             servers[name] = {
-                "command": mise or node,
-                "args": (["exec", "node@24.21.0", "--", node] if mise else [])
-                + [str(launcher.resolve())],
+                "command": command,
+                "args": prefix_args + [node_arg, str(launcher.resolve())]
+                if prefix_args
+                else [str(launcher.resolve())],
                 "transport": "stdio",
-                "source": "pomerado",
+                "source": SYNC_SOURCE,
             }
             found.append(name)
+    elif root.is_dir():
+        logger.warning(
+            "No mise or node runtime on PATH; no integrations registered"
+        )
+    # Reconcile deletions: a sync-managed entry whose integration is
+    # gone from disk leaves the registry (B-31). Only when the root
+    # itself exists — a missing root means a wrong path, and wiping
+    # every managed entry on a typo would lose data.
+    if root.is_dir():
+        for name in [
+            name
+            for name, entry in servers.items()
+            if entry.get("source") == SYNC_SOURCE and name not in found
+        ]:
+            del servers[name]
     write_registry(registry, settings)
     return found
+
+
+def export_registry(registry: dict) -> dict:
+    """The standard mcpServers document, preserving every stored field."""
+    exported = {}
+    for name, entry in registry.get("servers", {}).items():
+        server = {"command": entry["command"], "args": entry.get("args", [])}
+        for key in ("transport", "requires_env", "source", "tools"):
+            if key in entry:
+                server[key] = entry[key]
+        exported[name] = server
+    return {"mcpServers": exported}
+
+
+def _default_integrations_root() -> Path:
+    return REPO_ROOT / "integrations"
 
 
 def main() -> None:
@@ -92,7 +227,7 @@ def main() -> None:
     commands.add_parser("list")
     commands.add_parser("export")
     sync = commands.add_parser("sync")
-    sync.add_argument("root", nargs="?", default="integrations")
+    sync.add_argument("root", nargs="?", default=None)
     add = commands.add_parser("add")
     add.add_argument("name")
     add.add_argument("executable")
@@ -101,35 +236,50 @@ def main() -> None:
     remove.add_argument("name")
     args = parser.parse_args()
     settings = load_settings()
-    if args.command in {"list", "export"}:
-        sync_integrations(Path("integrations"), settings)
-    registry = read_registry(settings)
-    servers = registry.setdefault("servers", {})
-    if args.command == "list":
-        print("\n".join(sorted(servers)) or "No MCP servers registered")
-    elif args.command == "export":
-        print(json.dumps({"mcpServers": {
-            name: {"command": entry["command"], "args": entry.get("args", [])}
-            for name, entry in servers.items()
-        }}, indent=2))
-    elif args.command == "sync":
-        print("Registered: " + (", ".join(sync_integrations(Path(args.root), settings)) or "none"))
-    elif args.command == "add":
-        if not args.name.isidentifier() or args.name == "bethy":
-            parser.error("choose a simple name other than bethy")
-        executable = Path(args.executable).expanduser().resolve()
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            parser.error("executable must be an existing local program")
-        servers[args.name] = {
-            "command": str(executable), "args": args.arguments, "transport": "stdio"
-        }
-        write_registry(registry, settings)
-    elif args.command == "remove":
-        if args.name == "bethy":
-            parser.error("the built-in BETHY server cannot be removed")
-        if servers.pop(args.name, None) is None:
-            parser.error("server not found")
-        write_registry(registry, settings)
+    try:
+        if args.command == "sync":
+            root = Path(args.root) if args.root else _default_integrations_root()
+            if not root.is_absolute():
+                root = REPO_ROOT / root
+            if shutil.which("mise") is None and shutil.which("node") is None:
+                print(
+                    "Skipped: no mise or node runtime found on PATH.",
+                    file=sys.stderr,
+                )
+            found = sync_integrations(root, settings)
+            print("Registered: " + (", ".join(found) or "none"))
+            return
+        # list and export are pure reads (B-15): they never sync or
+        # otherwise write the registry.
+        registry = read_registry(settings)
+        servers = registry.setdefault("servers", {})
+        if args.command == "list":
+            print("\n".join(sorted(servers)) or "No MCP servers registered")
+        elif args.command == "export":
+            print(json.dumps(export_registry(registry), indent=2))
+        elif args.command == "add":
+            if not args.name.isidentifier() or args.name == "bethy":
+                parser.error("choose a simple name other than bethy")
+            if args.name in servers:
+                parser.error(
+                    f"server '{args.name}' is already registered; "
+                    "remove it before re-adding"
+                )
+            executable = Path(args.executable).expanduser().resolve()
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                parser.error("executable must be an existing local program")
+            servers[args.name] = {
+                "command": str(executable), "args": args.arguments, "transport": "stdio"
+            }
+            write_registry(registry, settings)
+        elif args.command == "remove":
+            if args.name == "bethy":
+                parser.error("the built-in BETHY server cannot be removed")
+            if servers.pop(args.name, None) is None:
+                parser.error("server not found")
+            write_registry(registry, settings)
+    except RegistryError as error:
+        raise SystemExit(f"error: {error}") from error
 
 
 if __name__ == "__main__":
