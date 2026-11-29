@@ -21,8 +21,6 @@ struct Policy {
 struct Rule {
     tool: String,
     action: String,
-    authority: Option<String>,
-    to: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -36,22 +34,20 @@ struct Plan {
     decision: String,
 }
 
-fn decision(policy: &Policy, tool: &str, authority: Option<&str>, to: Option<&str>) -> String {
+/// First rule whose tool matches exactly or by `*`-prefix wins; otherwise
+/// the policy default applies. Matching is on the tool label only: the
+/// router emits no authority/recipient context, so rule fields for them
+/// could never match and are not part of the schema (B-06).
+fn decision(policy: &Policy, tool: &str) -> String {
     policy
         .rules
         .iter()
         .find(|rule| {
-            let tool_matches = rule.tool == tool
+            rule.tool == tool
                 || rule
                     .tool
                     .strip_suffix('*')
-                    .is_some_and(|prefix| tool.starts_with(prefix));
-            tool_matches
-                && rule
-                    .authority
-                    .as_deref()
-                    .is_none_or(|value| Some(value) == authority)
-                && rule.to.as_deref().is_none_or(|value| Some(value) == to)
+                    .is_some_and(|prefix| tool.starts_with(prefix))
         })
         .map_or(&policy.default, |rule| &rule.action)
         .to_ascii_uppercase()
@@ -123,7 +119,7 @@ fn route(request: Request, policy: &Policy) -> Plan {
         decision: if tool.is_empty() {
             "ALLOW".to_owned()
         } else {
-            decision(policy, tool, None, None)
+            decision(policy, tool)
         },
     }
 }
