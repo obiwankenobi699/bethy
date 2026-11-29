@@ -102,6 +102,14 @@ def test_console_script_names_unchanged_targets_updated():
 
 
 def test_setup_builds_the_renamed_crate():
+    # Piece 13 split the step implementations out of setup.py (S-08):
+    # prepare_rust now lives in scripts/build_steps.py, and setup.py is
+    # the thin runner that schedules it as the "build-router" step.
+    # The guarantee is unchanged: setup builds the renamed router/
+    # crate and produces the bethy-router binary.
+    steps = (ROOT / "scripts" / "build_steps.py").read_text()
+    assert 'ROOT / "router" / "Cargo.toml"' in steps
+    assert '"orchestrator" / "Cargo.toml"' not in steps
+    assert "bethy-router" in steps
     setup = (ROOT / "scripts" / "setup.py").read_text()
-    assert '"router" / "Cargo.toml"' in setup
-    assert '"orchestrator" / "Cargo.toml"' not in setup
+    assert "build_steps.prepare_rust" in setup
