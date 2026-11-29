@@ -146,23 +146,23 @@ def test_cli_does_not_warn_for_a_known_site(monkeypatch, tmp_path, capsys):
     assert get_login(store, "college") == ("mukul", "pw")
 
 
-def test_agent_surfaces_the_credential_error_message(monkeypatch, store: Store):
+def test_dispatch_surfaces_the_credential_error_message(monkeypatch, store: Store):
     # The WhatsApp path must show the owner the actionable re-save
     # message, not fall through to the transports' generic failure.
     import asyncio
 
-    from bethy import agent
+    from bethy import dispatch
 
-    class FakeRouter:
-        async def plan(self, text, sites):
-            return {"action": "attendance", "argument": "college", "decision": "ALLOW"}
+    class FakePolicyClient:
+        async def route(self, text, sites):
+            return {"action": "attendance.check", "argument": "college", "decision": "ALLOW"}
 
     def broken_get_login(store_, name):
         raise CredentialError("The saved login for college could not be decrypted.")
 
-    monkeypatch.setattr(agent, "router", FakeRouter())
-    monkeypatch.setattr(agent, "get_login", broken_get_login)
+    monkeypatch.setattr(dispatch, "policy_client", FakePolicyClient())
+    monkeypatch.setattr(dispatch, "get_login", broken_get_login)
     reply = asyncio.run(
-        agent.handle("check attendance college", {"college": object()}, store)
+        dispatch.handle("check attendance college", {"college": object()}, store)
     )
     assert reply == "The saved login for college could not be decrypted."

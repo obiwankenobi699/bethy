@@ -1,11 +1,12 @@
 # BETHY policy — ACTIVE runtime rules.
 #
-# This file is loaded by the Rust router (orchestrator/) at startup and
-# decides whether a routed action may execute. It is not design notes.
+# This file is loaded by the Rust router (router/, crate bethy-router)
+# at startup and decides whether a routed action may execute. It is
+# not design notes.
 #
 # The router only ever emits these tool labels:
-#   notes.remember, notes.recall, notes.forget   (memory commands)
-#   browser.read                                 (attendance lookup)
+#   memory.remember, memory.recall, memory.forget   (memory commands)
+#   attendance.read                                 (attendance lookup)
 # Actions with no tool label (help, and plain replies) are always ALLOW
 # in the router and need no rule here.
 #
@@ -21,5 +22,5 @@
 # not execute.
 default: ASK
 rules:
-  - {tool: "notes.*", action: ALLOW}
-  - {tool: "browser.read", action: ALLOW}
+  - {tool: "memory.*", action: ALLOW}
+  - {tool: "attendance.read", action: ALLOW}

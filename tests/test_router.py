@@ -1,4 +1,4 @@
-"""Tests for the Router JSON-lines protocol (bethy/orchestrator.py).
+"""Tests for the PolicyClient JSON-lines protocol (bethy/policy_client.py).
 
 A fake subprocess stands in for the Rust router: it reads the request the
 Router wrote, and replies through a responder callable. This exercises the
@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from bethy.orchestrator import Router
+from bethy.policy_client import PolicyClient, Router
 
 
 class _FakeStdin:
@@ -73,7 +73,7 @@ def _echo_plan(request):
 
 
 def _router_with(process) -> Router:
-    router = Router()
+    router = PolicyClient()
     router.process = process
     return router
 
@@ -131,24 +131,24 @@ def test_invalid_json_is_rejected_and_process_restarted():
 
 
 def test_decision_for_sends_the_tool_label_not_chat_text():
-    # Structured callers (MCP, via agent.handle_action) ask for a
+    # Structured callers (MCP, via dispatch.handle_action) ask for a
     # tool's policy decision directly; no chat text is routed (B-14).
     def responder(request):
-        assert request["tool"] == "browser.read"
+        assert request["tool"] == "attendance.read"
         assert "text" not in request
         return {"id": request["id"], "action": "", "argument": "",
                 "decision": "ALLOW"}
 
     process = FakeProcess(responder)
     router = _router_with(process)
-    assert asyncio.run(router.decision_for("browser.read")) == "ALLOW"
-    assert process.requests[0]["tool"] == "browser.read"
+    assert asyncio.run(router.decision_for("attendance.read")) == "ALLOW"
+    assert process.requests[0]["tool"] == "attendance.read"
 
 
 def test_timeout_restarts_process_so_next_plan_is_not_desynced(monkeypatch):
-    import bethy.orchestrator as orchestrator
+    import bethy.policy_client as policy_client_module
 
-    monkeypatch.setattr(orchestrator, "RESPONSE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(policy_client_module, "RESPONSE_TIMEOUT_SECONDS", 0.05)
     slow = FakeProcess(_echo_plan, delay=1.0)
     router = _router_with(slow)
     with pytest.raises((asyncio.TimeoutError, TimeoutError)):
@@ -159,6 +159,6 @@ def test_timeout_restarts_process_so_next_plan_is_not_desynced(monkeypatch):
     # The next call must use a fresh process and get *its own* response.
     fresh = FakeProcess(_echo_plan)
     router.process = fresh
-    plan = asyncio.run(router.plan("recall", []))
+    plan = asyncio.run(router.route("recall", []))
     assert plan["argument"] == "ok"
     assert fresh.requests[0]["text"] == "recall"

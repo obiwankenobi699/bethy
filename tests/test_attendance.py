@@ -14,8 +14,8 @@ import asyncio
 import pytest
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from bethy import browser as browser_module
-from bethy.browser import AttendanceError, read_attendance
+from bethy import attendance as browser_module
+from bethy.attendance import AttendanceError, read_attendance
 from bethy.config import Site
 
 
@@ -229,39 +229,39 @@ def test_attendance_errors_do_not_contain_the_password(monkeypatch):
     assert "mukul" not in str(caught.value)
 
 
-# -- agent surface ------------------------------------------------------
+# -- dispatch surface ---------------------------------------------------
 
 
-def test_agent_surfaces_the_attendance_error_message(monkeypatch, store):
-    from bethy import agent
+def test_dispatch_surfaces_the_attendance_error_message(monkeypatch, store):
+    from bethy import dispatch
 
-    class FakeRouter:
-        async def plan(self, text, sites):
-            return {"action": "attendance", "argument": "college", "decision": "ALLOW"}
+    class FakePolicyClient:
+        async def route(self, text, sites):
+            return {"action": "attendance.check", "argument": "college", "decision": "ALLOW"}
 
     async def broken_read_attendance(site, username, password):
         raise AttendanceError("Login failed for college: still showing the login form.")
 
-    monkeypatch.setattr(agent, "router", FakeRouter())
-    monkeypatch.setattr(agent, "get_login", lambda store_, name: ("mukul", "s3cret"))
-    monkeypatch.setattr(agent, "read_attendance", broken_read_attendance)
+    monkeypatch.setattr(dispatch, "policy_client", FakePolicyClient())
+    monkeypatch.setattr(dispatch, "get_login", lambda store_, name: ("mukul", "s3cret"))
+    monkeypatch.setattr(dispatch, "read_attendance", broken_read_attendance)
     reply = asyncio.run(
-        agent.handle("check attendance college", {"college": SITE}, store)
+        dispatch.handle("check attendance college", {"college": SITE}, store)
     )
     assert reply == "Login failed for college: still showing the login form."
 
 
-def test_agent_rejects_an_unknown_site_before_using_a_login(monkeypatch, store):
-    from bethy import agent
+def test_dispatch_rejects_an_unknown_site_before_using_a_login(monkeypatch, store):
+    from bethy import dispatch
 
-    class FakeRouter:
-        async def plan(self, text, sites):
-            return {"action": "attendance", "argument": "hogwarts", "decision": "ALLOW"}
+    class FakePolicyClient:
+        async def route(self, text, sites):
+            return {"action": "attendance.check", "argument": "hogwarts", "decision": "ALLOW"}
 
     def forbidden_get_login(store_, name):
         raise AssertionError("get_login must not be called for an unknown site")
 
-    monkeypatch.setattr(agent, "router", FakeRouter())
-    monkeypatch.setattr(agent, "get_login", forbidden_get_login)
-    reply = asyncio.run(agent.handle("check attendance hogwarts", {}, store))
+    monkeypatch.setattr(dispatch, "policy_client", FakePolicyClient())
+    monkeypatch.setattr(dispatch, "get_login", forbidden_get_login)
+    reply = asyncio.run(dispatch.handle("check attendance hogwarts", {}, store))
     assert reply.startswith("No site profile named hogwarts.")

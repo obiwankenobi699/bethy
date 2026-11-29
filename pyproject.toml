@@ -18,9 +18,9 @@ dependencies = [
 ]
 
 [project.scripts]
-bethy = "bethy.main:run"
+bethy = "bethy.transports.cloud_api:main"
 bethy-credentials = "bethy.credentials:main"
-bethy-bridge = "bethy.bridge:main"
+bethy-bridge = "bethy.transports.bridge_reader:main"
 bethy-registry = "bethy.mcp.registry:main"
 
 [tool.setuptools.packages.find]

@@ -1,19 +1,19 @@
 """The one owner-message pipeline shared by both WhatsApp transports.
 
-Before this module, the Cloud API webhook (bethy/main.py) and the
-personal bridge reader (bethy/bridge.py) each carried a copy-pasted
-claim -> dispatch -> send -> finish sequence (S-04) — including the
-same hard-coded error string — but with different claim ordering and
-different failure labels, so a fix applied to one silently missed the
-other. Both transports now adapt their arrivals to
-:func:`handle_incoming` and supply only a ``send`` callable.
+Before this module, the Cloud API transport and the personal bridge
+reader each carried a copy-pasted claim -> dispatch -> send -> finish
+sequence (S-04) — including the same hard-coded error string — but
+with different claim ordering and different failure labels, so a fix
+applied to one silently missed the other. Both transports now adapt
+their arrivals to :func:`handle_incoming` and supply only a ``send``
+callable.
 
 The pipeline owns, in order:
 
 1. the owner check (the sender number must equal the allowed number),
 2. the dedupe claim (a message id is processed at most once; see
    bethy.store.message_log for the claim lifecycle),
-3. dispatch through bethy.agent.handle — the one dispatch path,
+3. dispatch through bethy.dispatch.handle — the one dispatch path,
 4. sending the reply, or the shared failure reply when dispatch or
    sending raises,
 5. finishing the dedupe claim with the outcome.
@@ -28,8 +28,8 @@ from typing import Awaitable, Callable
 
 import httpx
 
-from bethy.agent import handle
 from bethy.config import Site
+from bethy.dispatch import handle
 from bethy.store import Store
 
 logger = logging.getLogger(__name__)

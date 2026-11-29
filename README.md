@@ -1,13 +1,13 @@
 # BETHY
 
-BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit local memory. It receives messages through either Meta's official Cloud API or a local Go bridge for a personal linked account. A persistent Rust `orchestrator` routes commands and applies `policy.yaml`; Python handles the browser, encrypted credentials, memory, and replies. Website MCP generation is available through the included Pomerado source. The earlier design study is in `REPORT_AND_HERMES_VERDICT.md`.
+BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit local memory. It receives messages through either Meta's official Cloud API or a local Go bridge for a personal linked account. A persistent Rust router (`bethy-router`) routes commands and applies `policy.yaml`; Python handles attendance reads, encrypted credentials, memory, and replies. Website MCP generation is available through the included Pomerado source. The earlier design study is in `REPORT_AND_HERMES_VERDICT.md`.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
 | `bethy/` | Python agent, browser, credentials, and MCP registry |
-| `orchestrator/` | Rust command router and policy gate |
+| `router/` | Rust command router and policy gate (crate `bethy-router`) |
 | `services/site_mcp/` | Pomerado source for generating website MCP integrations |
 | `services/whatsapp_bridge/` | WhatsApp bridge source for a personal linked account |
 | `scripts/` | Local setup and service source updates |
@@ -18,7 +18,7 @@ Both service source trees are regular repository files, so a published checkout 
 ## Requirements
 
 - Linux or macOS, Python 3.11+, and a working Chromium installation through Playwright.
-- Rust/Cargo for `orchestrator/`, Node 24.21+ with Corepack for `services/site_mcp/`, and Go for the personal WhatsApp bridge. `mise` can install the pinned Rust, Node, and Go versions during setup.
+- Rust/Cargo for `router/`, Node 24.21+ with Corepack for `services/site_mcp/`, and Go for the personal WhatsApp bridge. `mise` can install the pinned Rust, Node, and Go versions during setup.
 - A dedicated WhatsApp number. Choose **one** transport: Meta Cloud API or the personal linked-account bridge.
 - For attendance, the real HTTPS portal URLs and CSS selectors. The supplied `sites.example.json` is only a template.
 - An OpenAI API key only if you want Pomerado to **create** a new website integration. BETHY's existing attendance lookup and memory commands do not need that key.
@@ -27,7 +27,7 @@ Both service source trees are regular repository files, so a published checkout 
 
 - Verifies Meta webhook subscriptions and checks the signature of incoming webhook requests.
 - Deduplicates message IDs and ignores messages from numbers other than the owner.
-- Routes commands and enforces allow/ask/deny decisions in the Rust orchestrator. Actions requiring approval are unavailable until an approval flow exists.
+- Routes commands and enforces allow/ask/deny decisions in the Rust router. Actions requiring approval are unavailable until an approval flow exists.
 - Accepts `check attendance`, `check attendance college`, and `help` over WhatsApp.
 - Keeps explicit local memories with `remember <fact>`, `recall [topic]`, and `forget <memory ID>`. These are searchable notes in SQLite, inspired by [Supermemory's Instinct teardown](https://supermemory.ai/blog/reverse-engineering-instinct-memory/) and [Hermes's bounded memory and session search](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/memory.md). Memories are not sent to Supermemory or any other service.
 - Logs into a site configured in `sites.json` using Playwright Chromium and returns text from its attendance element.
@@ -44,7 +44,7 @@ python scripts/setup.py --bridge
 # or: python scripts/setup.py
 ```
 
-Setup creates `.venv`, installs the Python package and Chromium, builds the release `orchestrator` binary and Pomerado, and writes `.env` and `sites.json` if absent. `--bridge` also builds the Go bridge into `data/bridge-runtime/`. No upstream clone is needed. Existing credentials and site profiles are preserved.
+Setup creates `.venv`, installs the Python package and Chromium, builds the release `bethy-router` binary and Pomerado, and writes `.env` and `sites.json` if absent. `--bridge` also builds the Go bridge into `data/bridge-runtime/`. No upstream clone is needed. Existing credentials and site profiles are preserved.
 
 1. In `.env`, replace `ALLOWED_NUMBER` with your number in international format without `+`, for example `919876543210`. The setup generated `BETHY_SECRET_KEY` encrypts site credentials. Keep it private and back it up separately.
 2. In `sites.json`, replace the example college URLs and CSS selectors with the real login and attendance page details. Profile names are simple identifiers such as `college`; both URLs must use HTTPS. Add more profiles for more sites.
@@ -134,4 +134,4 @@ The local `data/bethy.sqlite3` file contains encrypted site credentials, plainte
 
 ## Development
 
-Source lives in `bethy/`: `main.py` handles Cloud API webhooks, `bridge.py` connects to the personal account bridge, `orchestrator.py` connects to the Rust router, `credentials.py` manages encrypted logins, `browser.py` reads sites, and `mcp/` exposes tools and manages launchers. `orchestrator/` holds the native router and policy gate; `policy.yaml` is loaded by that process at startup. BETHY has no automated test suite yet. Pomerado's own build scripts and checks remain in `services/site_mcp/`. To validate a local build without running feature tests, use `python scripts/setup.py --bridge` and `git diff --check`.
+Source lives in `bethy/`: `transports/cloud_api.py` handles Cloud API webhooks, `transports/bridge_reader.py` connects to the personal account bridge, `dispatch.py` executes routed commands, `policy_client.py` connects to the Rust router, `credentials.py` manages encrypted logins, `attendance.py` reads sites, and `mcp/` exposes tools and manages launchers. (The old flat module names — `main.py`, `bridge.py`, `agent.py`, `orchestrator.py`, `browser.py`, `whatsapp.py` — remain as import shims.) `router/` holds the native router and policy gate; `policy.yaml` is loaded by that process at startup. The Python test suite lives in `tests/` (`python -m pytest`). Pomerado's own build scripts and checks remain in `services/site_mcp/`. To validate a local build without running feature tests, use `python scripts/setup.py --bridge` and `git diff --check`.

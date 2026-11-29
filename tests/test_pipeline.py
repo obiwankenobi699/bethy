@@ -3,7 +3,7 @@
 Piece 10 (B-14, B-18, B-33; S-02/S-03/S-04): both WhatsApp transports
 run the one pipeline in bethy/transports/pipeline.py — owner check,
 dedupe claim/finish, dispatch, reply — and the MCP tools call the
-dispatch core with a structured action (bethy.agent.handle_action)
+dispatch core with a structured action (bethy.dispatch.handle_action)
 instead of fabricating chat text for the router to re-parse.
 """
 
@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from bethy import agent
+from bethy import dispatch
 from bethy.store import Store
 from bethy.transports import pipeline
 from bethy.transports.pipeline import handle_incoming, send_with_retry
@@ -173,7 +173,7 @@ def test_retry_gives_up_after_the_second_attempt():
 # -- structured dispatch for MCP (B-14) ---------------------------------
 
 
-class _FakePolicyRouter:
+class _FakePolicyClient:
     """Router stand-in: decisions by tool label, no text routing."""
 
     def __init__(self, decisions=None):
@@ -184,24 +184,24 @@ class _FakePolicyRouter:
         self.asked.append(tool)
         return self.decisions.get(tool, "ALLOW")
 
-    async def plan(self, text, sites):  # pragma: no cover - must not be used
+    async def route(self, text, sites):  # pragma: no cover - must not be used
         raise AssertionError("structured dispatch must not route chat text")
 
 
 def test_handle_action_remember_is_policy_gated_by_tool(monkeypatch, store: Store):
-    fake = _FakePolicyRouter()
-    monkeypatch.setattr(agent, "router", fake)
-    reply = _run(agent.handle_action("remember", "the gate closes at nine", {}, store))
+    fake = _FakePolicyClient()
+    monkeypatch.setattr(dispatch, "policy_client", fake)
+    reply = _run(dispatch.handle_action("memory.remember", "the gate closes at nine", {}, store))
     assert reply == "Remembered as #1."
-    assert fake.asked == ["notes.remember"]
+    assert fake.asked == ["memory.remember"]
     assert [note for _, note in store.recall("gate")] == ["the gate closes at nine"]
 
 
 def test_handle_action_respects_an_ask_decision(monkeypatch, store: Store):
-    fake = _FakePolicyRouter({"notes.forget": "ASK"})
-    monkeypatch.setattr(agent, "router", fake)
+    fake = _FakePolicyClient({"memory.forget": "ASK"})
+    monkeypatch.setattr(dispatch, "policy_client", fake)
     number = store.remember("temporary")
-    reply = _run(agent.handle_action("forget", str(number), {}, store))
+    reply = _run(dispatch.handle_action("memory.forget", str(number), {}, store))
     assert reply == "This action requires approval, which is not configured yet."
     assert store.recall("temporary") != []
 
@@ -223,11 +223,11 @@ def test_handle_action_attendance_matches_the_chat_path(monkeypatch, store: Stor
         assert (username, password) == ("mukul", "s3cret")
         return "92%"
 
-    monkeypatch.setattr(agent, "router", _FakePolicyRouter())
-    monkeypatch.setattr(agent, "get_login", lambda store_, name: ("mukul", "s3cret"))
-    monkeypatch.setattr(agent, "read_attendance", fake_read_attendance)
+    monkeypatch.setattr(dispatch, "policy_client", _FakePolicyClient())
+    monkeypatch.setattr(dispatch, "get_login", lambda store_, name: ("mukul", "s3cret"))
+    monkeypatch.setattr(dispatch, "read_attendance", fake_read_attendance)
     reply = _run(
-        agent.handle_action("attendance", "college", {"college": site}, store)
+        dispatch.handle_action("attendance.check", "college", {"college": site}, store)
     )
     assert reply == "Attendance at college:\n92%"
 
@@ -239,4 +239,4 @@ def test_mcp_server_uses_structured_dispatch_not_fabricated_text():
     assert "handle_action" in source
     assert 'f"check attendance' not in source
     assert '"recall " +' not in source
-    assert "router.plan" not in source
+    assert "policy_client.route" not in source

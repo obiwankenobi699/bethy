@@ -1,8 +1,8 @@
 """Policy truth tests (B-06/B-07): policy.yaml may only promise what fires.
 
-The Rust router only ever emits the tool labels ``notes.remember``,
-``notes.recall``, ``notes.forget`` and ``browser.read`` (see route() in
-orchestrator/src/main.rs), and it matches rules on the tool label alone.
+The Rust router only ever emits the tool labels ``memory.remember``,
+``memory.recall``, ``memory.forget`` and ``attendance.read`` (see route()
+in router/src/routing.rs), and it matches rules on the tool label alone.
 These tests pin policy.yaml to that reality: no rules for tools that do
 not exist, no rule fields the matcher cannot evaluate, and the default
 stays ASK so an unlisted emitted tool cannot silently execute.
@@ -14,7 +14,7 @@ from pathlib import Path
 POLICY = Path(__file__).resolve().parents[1] / "policy.yaml"
 
 # Tool labels the router can emit, as exact names or `*`-prefix rules.
-EMITTED_TOOLS = {"notes.remember", "notes.recall", "notes.forget", "browser.read"}
+EMITTED_TOOLS = {"memory.remember", "memory.recall", "memory.forget", "attendance.read"}
 
 # Tools/rules that were listed before the cleanup but can never fire:
 # no router route emits them and no feature behind them exists.

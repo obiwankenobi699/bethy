@@ -44,7 +44,7 @@ def add_config(path: Path, values: dict[str, str]) -> None:
 
 
 def prepare_rust() -> None:
-    manifest = ROOT / "orchestrator" / "Cargo.toml"
+    manifest = ROOT / "router" / "Cargo.toml"
     mise = shutil.which("mise")
     if mise:
         run(mise, "install", "rust@1.91.1")
