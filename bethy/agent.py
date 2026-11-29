@@ -30,7 +30,9 @@ async def handle(text: str, sites: dict[str, Site], store: Store) -> str:
         number = store.remember(note)
         return f"Remembered as #{number}."
     if action == "recall":
-        notes = store.recall(argument.strip(" ?"))
+        # The router already trims the query and strips a trailing '?';
+        # do not strip again here (B-25 double-strip).
+        notes = store.recall(argument)
         return "\n".join(f"#{number}: {note}" for number, note in notes) or "No matching memories."
     if action == "forget":
         number = argument
