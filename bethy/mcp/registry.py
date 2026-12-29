@@ -21,11 +21,13 @@ Correctness rules (B-15, B-31, B-32):
 """
 
 import argparse
+import contextlib
 import json
 import logging
 import os
 import shutil
 import sys
+import threading
 import tempfile
 from pathlib import Path
 
@@ -67,6 +69,57 @@ def registry_path(settings: Settings | None = None) -> Path:
 
 def _backup_path(path: Path) -> Path:
     return path.with_name(path.name + ".bak")
+
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    fcntl = None  # type: ignore[assignment]
+
+_lock_state = threading.local()
+
+
+@contextlib.contextmanager
+def registry_lock(settings: Settings | None = None):
+    """Exclusive lock serializing registry read-modify-write cycles.
+
+    Atomic renames stop torn files, but two processes that both read,
+    modify, and write back still lose one update (setup registering
+    the built-in while the owner runs ``add``, say). Mutating
+    operations hold this lock across the whole cycle; ``write_registry``
+    takes it too, so a bare write cannot interleave with a cycle.
+    Re-entrant within one thread (a cycle ends in a write), exclusive
+    across threads and processes via ``flock`` on a lock file beside
+    the registry. Where ``flock`` is unavailable the lock degrades to
+    in-process only rather than failing the write.
+    """
+    path = registry_path(settings)
+    held = getattr(_lock_state, "held", None)
+    if held is None:
+        held = _lock_state.held = {}
+    key = str(path)
+    if held.get(key):
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    handle = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held[key] = 0
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        os.close(handle)
 
 
 def _parse_registry(text: str, origin: Path) -> dict:
@@ -188,70 +241,73 @@ def read_registry(settings: Settings | None = None) -> dict:
 
 
 def write_registry(registry: dict, settings: Settings | None = None) -> None:
-    issues = validate_registry(registry)
-    if issues:
-        shown = "; ".join(issues[:5])
-        if len(issues) > 5:
-            shown += f"; and {len(issues) - 5} more"
-        raise RegistryError(f"refusing to write an invalid registry: {shown}")
-    path = registry_path(settings)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.is_file():
-        # Keep the last *good* state as the recovery copy. Backing up
-        # a corrupt current file would destroy the last-known-good
-        # copy exactly when it is needed.
-        try:
-            _load_registry_file(path)
-        except (RegistryError, OSError):
-            logger.warning(
-                "Current registry %s is unreadable; keeping the "
-                "existing backup untouched",
-                path,
-            )
-        else:
-            # The backup gets the same atomic treatment as the live
-            # file: copying in place could leave a torn .bak after a
-            # crash, and would follow a planted symlink.
-            _atomic_write_bytes(_backup_path(path), path.read_bytes())
-    _atomic_write_bytes(
-        path, (json.dumps(registry, indent=2) + "\n").encode("utf-8")
-    )
+    with registry_lock(settings):
+        issues = validate_registry(registry)
+        if issues:
+            shown = "; ".join(issues[:5])
+            if len(issues) > 5:
+                shown += f"; and {len(issues) - 5} more"
+            raise RegistryError(f"refusing to write an invalid registry: {shown}")
+        path = registry_path(settings)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.is_file():
+            # Keep the last *good* state as the recovery copy. Backing up
+            # a corrupt current file would destroy the last-known-good
+            # copy exactly when it is needed.
+            try:
+                _load_registry_file(path)
+            except (RegistryError, OSError):
+                logger.warning(
+                    "Current registry %s is unreadable; keeping the "
+                    "existing backup untouched",
+                    path,
+                )
+            else:
+                # The backup gets the same atomic treatment as the live
+                # file: copying in place could leave a torn .bak after a
+                # crash, and would follow a planted symlink.
+                _atomic_write_bytes(_backup_path(path), path.read_bytes())
+        _atomic_write_bytes(
+            path, (json.dumps(registry, indent=2) + "\n").encode("utf-8")
+        )
 
 
 def register_builtin(python: Path, settings: Settings | None = None) -> None:
-    registry = read_registry(settings)
-    registry.setdefault("servers", {})["bethy"] = {
-        "command": str(python.absolute()),
-        "args": ["-m", "bethy.mcp.server"],
-        "transport": "stdio",
-        "tools": ["list_sites", "check_attendance", "recall_memory"],
-        "enabled": True,
-        "trust": "builtin",
-    }
-    write_registry(registry, settings)
+    with registry_lock(settings):
+        registry = read_registry(settings)
+        registry.setdefault("servers", {})["bethy"] = {
+            "command": str(python.absolute()),
+            "args": ["-m", "bethy.mcp.server"],
+            "transport": "stdio",
+            "tools": ["list_sites", "check_attendance", "recall_memory"],
+            "enabled": True,
+            "trust": "builtin",
+        }
+        write_registry(registry, settings)
 
 
 def register_pomerado(source: Path, root: Path, settings: Settings | None = None) -> bool:
-    launcher = source / "dist" / "typescript" / "src" / "standalone" / "mcp-cli.js"
-    if not launcher.is_file():
-        return False
-    mise = shutil.which("mise")
-    node = shutil.which("node")
-    if not mise and not node:
-        return False
-    registry = read_registry(settings)
-    registry.setdefault("servers", {})["pomerado"] = {
-        "command": mise or node,
-        "args": (["exec", "node@24.21.0", "--", "node"] if mise else [])
-        + [str(launcher.resolve()), "mint", "--root", str(root.resolve())],
-        "transport": "stdio",
-        "requires_env": ["OPENAI_API_KEY"],
-        "source": str(source.resolve()),
-        "enabled": True,
-        "trust": "local",
-    }
-    write_registry(registry, settings)
-    return True
+    with registry_lock(settings):
+        launcher = source / "dist" / "typescript" / "src" / "standalone" / "mcp-cli.js"
+        if not launcher.is_file():
+            return False
+        mise = shutil.which("mise")
+        node = shutil.which("node")
+        if not mise and not node:
+            return False
+        registry = read_registry(settings)
+        registry.setdefault("servers", {})["pomerado"] = {
+            "command": mise or node,
+            "args": (["exec", "node@24.21.0", "--", "node"] if mise else [])
+            + [str(launcher.resolve()), "mint", "--root", str(root.resolve())],
+            "transport": "stdio",
+            "requires_env": ["OPENAI_API_KEY"],
+            "source": str(source.resolve()),
+            "enabled": True,
+            "trust": "local",
+        }
+        write_registry(registry, settings)
+        return True
 
 
 def _node_runtime() -> tuple[str | None, list[str], str | None]:
@@ -278,53 +334,54 @@ def sync_integrations(root: Path, settings: Settings | None = None) -> list[str]
     entries it does not manage (built-in, Pomerado launcher, manually
     added) untouched. Returns the names registered from disk.
     """
-    registry = read_registry(settings)
-    servers = registry.setdefault("servers", {})
-    found = []
-    command, prefix_args, node_arg = _node_runtime()
-    if root.is_dir() and command is not None:
-        for launcher in sorted(root.glob("*/mcp.mjs")):
-            name = launcher.parent.name
-            if not name.isidentifier() or not (launcher.parent / "mcp.json").is_file():
-                continue
-            existing = servers.get(name)
-            if existing is not None and existing.get("source") != SYNC_SOURCE:
-                # A manually registered server with this name: sync
-                # does not overwrite entries it does not manage.
-                logger.warning(
-                    "Skipping integration %s: a manually registered "
-                    "server already uses that name",
-                    name,
-                )
-                continue
-            servers[name] = {
-                "command": command,
-                "args": prefix_args + [node_arg, str(launcher.resolve())]
-                if prefix_args
-                else [str(launcher.resolve())],
-                "transport": "stdio",
-                "source": SYNC_SOURCE,
-                "enabled": True,
-                "trust": "local",
-            }
-            found.append(name)
-    elif root.is_dir():
-        logger.warning(
-            "No mise or node runtime on PATH; no integrations registered"
-        )
-    # Reconcile deletions: a sync-managed entry whose integration is
-    # gone from disk leaves the registry (B-31). Only when the root
-    # itself exists — a missing root means a wrong path, and wiping
-    # every managed entry on a typo would lose data.
-    if root.is_dir():
-        for name in [
-            name
-            for name, entry in servers.items()
-            if entry.get("source") == SYNC_SOURCE and name not in found
-        ]:
-            del servers[name]
-    write_registry(registry, settings)
-    return found
+    with registry_lock(settings):
+        registry = read_registry(settings)
+        servers = registry.setdefault("servers", {})
+        found = []
+        command, prefix_args, node_arg = _node_runtime()
+        if root.is_dir() and command is not None:
+            for launcher in sorted(root.glob("*/mcp.mjs")):
+                name = launcher.parent.name
+                if not name.isidentifier() or not (launcher.parent / "mcp.json").is_file():
+                    continue
+                existing = servers.get(name)
+                if existing is not None and existing.get("source") != SYNC_SOURCE:
+                    # A manually registered server with this name: sync
+                    # does not overwrite entries it does not manage.
+                    logger.warning(
+                        "Skipping integration %s: a manually registered "
+                        "server already uses that name",
+                        name,
+                    )
+                    continue
+                servers[name] = {
+                    "command": command,
+                    "args": prefix_args + [node_arg, str(launcher.resolve())]
+                    if prefix_args
+                    else [str(launcher.resolve())],
+                    "transport": "stdio",
+                    "source": SYNC_SOURCE,
+                    "enabled": True,
+                    "trust": "local",
+                }
+                found.append(name)
+        elif root.is_dir():
+            logger.warning(
+                "No mise or node runtime on PATH; no integrations registered"
+            )
+        # Reconcile deletions: a sync-managed entry whose integration is
+        # gone from disk leaves the registry (B-31). Only when the root
+        # itself exists — a missing root means a wrong path, and wiping
+        # every managed entry on a typo would lose data.
+        if root.is_dir():
+            for name in [
+                name
+                for name, entry in servers.items()
+                if entry.get("source") == SYNC_SOURCE and name not in found
+            ]:
+                del servers[name]
+        write_registry(registry, settings)
+        return found
 
 
 def _entry_or_raise(registry: dict, name: str) -> dict:
@@ -345,13 +402,14 @@ def set_enabled(
     built-in server may be disabled too — the change is reversible
     and the owner is the authority over their own catalog.
     """
-    registry = read_registry(settings)
-    entry = _entry_or_raise(registry, name)
-    changed = entry.get("enabled", True) is not enabled
-    if changed:
-        entry["enabled"] = enabled
-        write_registry(registry, settings)
-    return {"name": name, "enabled": enabled, "changed": changed}
+    with registry_lock(settings):
+        registry = read_registry(settings)
+        entry = _entry_or_raise(registry, name)
+        changed = entry.get("enabled", True) is not enabled
+        if changed:
+            entry["enabled"] = enabled
+            write_registry(registry, settings)
+        return {"name": name, "enabled": enabled, "changed": changed}
 
 
 def set_trust(name: str, trust: str, settings: Settings | None = None) -> dict:
@@ -363,25 +421,26 @@ def set_trust(name: str, trust: str, settings: Settings | None = None) -> dict:
     claim it — that label means "ships with BETHY", not "trusted a
     lot".
     """
-    if trust not in TRUST_LEVELS:
-        raise RegistryError(
-            f"unknown trust level {trust!r} "
-            f"(choose from {', '.join(sorted(TRUST_LEVELS))})"
+    with registry_lock(settings):
+        if trust not in TRUST_LEVELS:
+            raise RegistryError(
+                f"unknown trust level {trust!r} "
+                f"(choose from {', '.join(sorted(TRUST_LEVELS))})"
+            )
+        if name == "bethy" and trust != "builtin":
+            raise RegistryError("the built-in BETHY server's trust is fixed")
+        if name != "bethy" and trust == "builtin":
+            raise RegistryError("only the built-in BETHY server may be 'builtin'")
+        registry = read_registry(settings)
+        entry = _entry_or_raise(registry, name)
+        current = entry.get(
+            "trust", "builtin" if name == "bethy" else "local"
         )
-    if name == "bethy" and trust != "builtin":
-        raise RegistryError("the built-in BETHY server's trust is fixed")
-    if name != "bethy" and trust == "builtin":
-        raise RegistryError("only the built-in BETHY server may be 'builtin'")
-    registry = read_registry(settings)
-    entry = _entry_or_raise(registry, name)
-    current = entry.get(
-        "trust", "builtin" if name == "bethy" else "local"
-    )
-    changed = current != trust
-    if changed:
-        entry["trust"] = trust
-        write_registry(registry, settings)
-    return {"name": name, "trust": trust, "changed": changed}
+        changed = current != trust
+        if changed:
+            entry["trust"] = trust
+            write_registry(registry, settings)
+        return {"name": name, "trust": trust, "changed": changed}
 
 
 def export_registry(registry: dict) -> dict:

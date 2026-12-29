@@ -170,3 +170,27 @@ def test_write_leaves_no_temp_files(settings):
     write_registry({"servers": {"b": {"command": "/bin/true"}}}, settings)
     leftovers = [p.name for p in settings.data_dir.iterdir() if ".tmp" in p.name]
     assert leftovers == []
+
+
+def test_registry_lock_blocks_other_writers_until_released(settings):
+    import threading
+
+    from bethy.mcp.registry import registry_lock
+
+    write_registry({"servers": {"a": {"command": "/bin/true"}}}, settings)
+    done = threading.Event()
+
+    def writer():
+        write_registry({"servers": {"b": {"command": "/bin/true"}}}, settings)
+        done.set()
+
+    with registry_lock(settings):
+        # Nested write in the holding thread must not deadlock.
+        write_registry({"servers": {"a": {"command": "/bin/true"}}}, settings)
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        assert not done.wait(0.3), "writer ran while the lock was held"
+    assert done.wait(5)
+    thread.join(5)
+    lock = registry_path(settings).with_name("mcp_registry.json.lock")
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
