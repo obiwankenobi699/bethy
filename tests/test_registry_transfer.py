@@ -203,3 +203,35 @@ def test_export_import_roundtrip_preserves_launch_fields(settings):
     assert entry["tools"] == ["recall"]
     assert entry["trust"] == "local"
     assert entry["enabled"] is False  # owner enables after import
+
+
+def test_cli_import_from_file_and_stdin(monkeypatch, settings, tmp_path, capsys):
+    source = tmp_path / "import.json"
+    source.write_text(
+        json.dumps({"mcpServers": {"mine": {"command": "/bin/true"}}})
+    )
+    _run_cli(monkeypatch, settings, ["import", str(source), "--json"])
+    assert json.loads(capsys.readouterr().out)["added"] == ["mine"]
+    # Re-importing the same name conflicts by default.
+    with pytest.raises(SystemExit):
+        _run_cli(monkeypatch, settings, ["import", str(source)])
+    capsys.readouterr()
+    _run_cli(
+        monkeypatch, settings, ["import", str(source), "--on-conflict", "skip"]
+    )
+    assert "Skipped: mine" in capsys.readouterr().out
+
+
+def test_cli_import_rejects_duplicate_keys_and_oversize(
+    monkeypatch, settings, tmp_path
+):
+    source = tmp_path / "dup.json"
+    source.write_text(
+        '{"mcpServers": {"a": {"command": "/bin/true"},'
+        ' "a": {"command": "/bin/false"}}}'
+    )
+    with pytest.raises(SystemExit, match="duplicate key"):
+        _run_cli(monkeypatch, settings, ["import", str(source)])
+    assert read_registry(settings)["servers"] == {}
+    with pytest.raises(SystemExit, match="does not exist"):
+        _run_cli(monkeypatch, settings, ["import", str(tmp_path / "nope.json")])

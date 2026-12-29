@@ -662,6 +662,23 @@ def main() -> None:
         "doctor", help="health report plus actionable fix hints"
     )
     doctor.add_argument("--json", action="store_true", dest="as_json")
+    import_command = commands.add_parser(
+        "import", help="import an mcpServers document from a file or stdin"
+    )
+    import_command.add_argument("path", help="JSON file to import, or - for stdin")
+    import_command.add_argument(
+        "--on-conflict",
+        choices=sorted(IMPORT_CONFLICT_MODES),
+        default="fail",
+        help="what to do when a name is already registered (default: fail)",
+    )
+    import_command.add_argument(
+        "--trust",
+        choices=["local", "untrusted"],
+        default="untrusted",
+        help="starting trust for new entries (default: untrusted)",
+    )
+    import_command.add_argument("--json", action="store_true", dest="as_json")
     sync = commands.add_parser("sync")
     sync.add_argument("root", nargs="?", default=None)
     add = commands.add_parser("add")
@@ -739,6 +756,49 @@ def main() -> None:
                 )
             found = sync_integrations(root, settings)
             print("Registered: " + (", ".join(found) or "none"))
+            return
+        if args.command == "import":
+            if args.path == "-":
+                raw = sys.stdin.buffer.read(MAX_REGISTRY_BYTES + 1)
+            else:
+                source = Path(args.path).expanduser()
+                if not source.is_file():
+                    raise RegistryError(f"import file {source} does not exist")
+                if source.stat().st_size > MAX_REGISTRY_BYTES:
+                    raise RegistryError(
+                        f"import file exceeds the "
+                        f"{MAX_REGISTRY_BYTES}-byte limit"
+                    )
+                raw = source.read_bytes()
+            if len(raw) > MAX_REGISTRY_BYTES:
+                raise RegistryError(
+                    f"import input exceeds the {MAX_REGISTRY_BYTES}-byte limit"
+                )
+            try:
+                document = loads_strict_json(raw.decode("utf-8"))
+            except ValueError as error:
+                raise RegistryError(
+                    f"import input is not valid JSON ({error})"
+                ) from error
+            result = import_registry(
+                document,
+                settings,
+                on_conflict=args.on_conflict,
+                trust=args.trust,
+            )
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                for verb in ("added", "replaced", "skipped"):
+                    if result[verb]:
+                        print(f"{verb.capitalize()}: {', '.join(result[verb])}")
+                if not any(result.values()):
+                    print("Nothing to import")
+                if result["added"]:
+                    print(
+                        "New servers start disabled; review them, then "
+                        "`bethy-registry enable NAME`."
+                    )
             return
         # list and export are pure reads (B-15): they never sync or
         # otherwise write the registry.
