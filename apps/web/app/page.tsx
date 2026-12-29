@@ -5,7 +5,11 @@ import {
   UnavailableState,
 } from "@/components/states";
 import { StatusBadge } from "@/components/status-badge";
-import { getRegistryOverview } from "@/lib/server/bethy-api";
+import { SystemPanel } from "@/components/system-panel";
+import {
+  getRegistryOverview,
+  getSystemStatus,
+} from "@/lib/server/bethy-api";
 
 export const dynamic = "force-dynamic";
 
@@ -15,14 +19,18 @@ export const dynamic = "force-dynamic";
  * so explicitly instead of failing.
  */
 export default async function HomePage() {
-  const result = await getRegistryOverview();
+  const [result, system] = await Promise.all([
+    getRegistryOverview(),
+    getSystemStatus(),
+  ]);
 
   return (
     <section>
       <h1>BETHY status</h1>
       <p className="lede">
-        Local health of the MCP registry on this machine. This panel only
-        reads — it launches nothing and shows no secret values.
+        Local health of the MCP registry and the BETHY components on this
+        machine. This panel only reads — it launches nothing and shows no
+        secret values.
       </p>
 
       {result.state !== "ready" ? (
@@ -108,6 +116,8 @@ export default async function HomePage() {
           )}
         </>
       )}
+
+      <SystemPanel result={system} />
     </section>
   );
 }
