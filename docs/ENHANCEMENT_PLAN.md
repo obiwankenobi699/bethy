@@ -33,9 +33,9 @@ Rules for the UI, from day one:
 - **Read-mostly.** Mutations go through the same validated paths as the CLI
   (registry add/remove, memory forget), never by editing files directly.
 
-Planned UI slices (hour 2+): scaffold under `ui/`, a local API surface for
-registry list/health and memory recall, dashboard panels with the fallback
-states above, then attendance/site status.
+UI slices: scaffold under `apps/web/` with a local API surface for registry
+list/health and dashboard panels with the fallback states above landed in
+hour 4 (below); memory recall and attendance/site status are next.
 
 ## MCP registry hardening (hours 1–3)
 
@@ -116,3 +116,20 @@ summaries (`bethy/mcp/query.py`, launch arguments withheld), `show`,
 `--json` output, and `bethy/mcp/api.py` — the structured facade the
 Next.js UI's localhost service will call. Next slice is that service
 plus the UI scaffold; the registry contract it needs now exists.
+
+## Local dashboard (hour 4)
+
+`apps/web/` is a Next.js + TypeScript app (Linux/macOS, `npm run dev` /
+`npm start`, both pinned to `127.0.0.1:3100`) with a status/health view,
+MCP registry list (search/trust/enabled filters) and detail views, and
+loading/empty/no-match/error/not-found fallbacks. It reads only through
+`bethy/ui_api.py` (`bethy-ui-api`, `127.0.0.1:8765`): a read-only
+FastAPI service over `bethy/mcp/api.py` that refuses non-loopback binds
+and `Host` headers and scrubs filesystem-path fields from payloads.
+The web server validates `BETHY_API_URL` as loopback-only, re-builds
+every payload field by field (unknown/secret-shaped fields dropped),
+and exposes loopback-guarded read-only JSON routes (`/api/status`,
+`/api/registry`, `/api/registry/[name]`) with allowlisted filters.
+Mutations stay on the CLI. Next slices: memory recall panel,
+attendance/site status, router/bridge health, then guarded mutations
+through the same validated paths as the CLI.

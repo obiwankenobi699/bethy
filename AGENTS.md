@@ -19,7 +19,7 @@ BETHY's Python package is in `bethy/`:
 
 The old flat module names (`bethy/main.py`, `bethy/whatsapp.py`, `bethy/bridge.py`, `bethy/agent.py`, `bethy/orchestrator.py`, `bethy/browser.py`, `bethy/db.py`) remain only as compatibility import shims — put new code in the canonical modules above.
 
-`router/` holds the Rust router (crate and binary `bethy-router`): `src/routing.rs` is the command grammar, `src/policy.rs` the policy engine, `src/main.rs` the stdio loop. `policy.yaml` is **active runtime policy** loaded by the router at startup — edit it as live security policy, never as documentation, and only reference tool labels the router actually emits (`memory.*`, `attendance.read`). `README.md` is the user manual. `docs/history/2026-11-26-hermes-design-study.md` is a superseded design study kept as history — do not treat it as current architecture. `sites.example.json` is the site profile template. There is no dashboard or web UI yet; the planned UI is a local-first Next.js web app (`docs/ENHANCEMENT_PLAN.md`), localhost-only, never in the WhatsApp message path.
+`router/` holds the Rust router (crate and binary `bethy-router`): `src/routing.rs` is the command grammar, `src/policy.rs` the policy engine, `src/main.rs` the stdio loop. `policy.yaml` is **active runtime policy** loaded by the router at startup — edit it as live security policy, never as documentation, and only reference tool labels the router actually emits (`memory.*`, `attendance.read`). `README.md` is the user manual. `docs/history/2026-11-26-hermes-design-study.md` is a superseded design study kept as history — do not treat it as current architecture. `sites.example.json` is the site profile template. `apps/web/` is the local-first Next.js dashboard (status/health + registry list/detail, read-only) backed by `bethy/ui_api.py` (`bethy-ui-api`, loopback-only, path-scrubbed payloads); it is never in the WhatsApp message path. See `apps/web/README.md` and `docs/ENHANCEMENT_PLAN.md`.
 
 ## Build, Test, and Development Commands
 
@@ -35,6 +35,7 @@ Run the services through the console scripts (names are stable; targets live in 
 - `.venv/bin/bethy-bridge` — personal bridge reader.
 - `.venv/bin/bethy-credentials set <site>` — store a site login locally.
 - `.venv/bin/bethy-registry list|show|export|import|sync|add|remove|health|doctor|validate|enable|disable|trust` — inspect or update the MCP catalog (list/show/export/health/doctor/validate are pure reads; `--json` on list/show/health/doctor/validate/enable/disable/trust/import).
+- `.venv/bin/bethy-ui-api` — read-only localhost API for the dashboard (127.0.0.1:8765; refuses non-loopback binds/hosts). Dashboard: `cd apps/web && npm run dev` (127.0.0.1:3100); checks: `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`.
 
 Python 3.11+ is required. The personal account transport also needs the Go bridge, built by setup into `data/bridge-runtime/`.
 

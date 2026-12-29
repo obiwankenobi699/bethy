@@ -7,6 +7,7 @@ BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit loc
 | Path | Purpose |
 | --- | --- |
 | `bethy/` | Python package: transports, dispatch, store, credentials, attendance, and MCP server/registry |
+| `apps/web/` | Local-first Next.js dashboard (status/health + MCP registry views), loopback-only |
 | `router/` | Rust command router and policy gate (crate `bethy-router`) |
 | `services/site_mcp/` | Pomerado source for generating website MCP integrations |
 | `services/whatsapp_bridge/` | WhatsApp bridge source for a personal linked account |
@@ -112,15 +113,24 @@ Setup registers BETHY's own stdio MCP server and the source-built Pomerado minte
 .venv/bin/bethy-registry trust NAME local|untrusted
 ```
 
-`export` prints standard `mcpServers` JSON for a compatible client (or writes it atomically, mode `0600`, with `--output`; existing files need `--force`). `import` reads such a document back: it is validated as a whole and applied all-or-nothing, name conflicts fail unless `--on-conflict` says otherwise, the built-in entry cannot be imported, and new entries always start **disabled** with the `--trust` level (default `untrusted`) — trust/enablement claims inside the file are ignored, so review, then `enable`/`trust` each server yourself. The catalog is schema-validated on every read and write (strict names, `stdio` transport only, no plaintext secrets — declare variable names in `requires_env` instead), entries carry `enabled`/`trust` metadata, and `list`/`show`/`health`/`doctor`/`validate`/`enable`/`disable`/`trust` accept `--json` (errors carry a stable `code`) for scripts and the planned UI. Summaries withhold launch arguments; the built-in server's `builtin` trust is fixed and no other entry may claim it. Pomerado starts from `services/site_mcp/dist/` and offers tools to mint website integrations. Give its process `OPENAI_API_KEY` through the MCP client's environment; minting makes paid model calls. Follow [Pomerado's getting-started guide](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) for the client-specific connection and mint prompts. A completed integration is written under ignored `integrations/`; refresh the catalog with `.venv/bin/bethy-registry sync`. Its generated `mcp.mjs` and `mcp.json` are then registered as a local server.
+`export` prints standard `mcpServers` JSON for a compatible client (or writes it atomically, mode `0600`, with `--output`; existing files need `--force`). `import` reads such a document back: it is validated as a whole and applied all-or-nothing, name conflicts fail unless `--on-conflict` says otherwise, the built-in entry cannot be imported, and new entries always start **disabled** with the `--trust` level (default `untrusted`) — trust/enablement claims inside the file are ignored, so review, then `enable`/`trust` each server yourself. The catalog is schema-validated on every read and write (strict names, `stdio` transport only, no plaintext secrets — declare variable names in `requires_env` instead), entries carry `enabled`/`trust` metadata, and `list`/`show`/`health`/`doctor`/`validate`/`enable`/`disable`/`trust` accept `--json` (errors carry a stable `code`) for scripts and the local UI. Summaries withhold launch arguments; the built-in server's `builtin` trust is fixed and no other entry may claim it. Pomerado starts from `services/site_mcp/dist/` and offers tools to mint website integrations. Give its process `OPENAI_API_KEY` through the MCP client's environment; minting makes paid model calls. Follow [Pomerado's getting-started guide](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) for the client-specific connection and mint prompts. A completed integration is written under ignored `integrations/`; refresh the catalog with `.venv/bin/bethy-registry sync`. Its generated `mcp.mjs` and `mcp.json` are then registered as a local server.
 
 `bethy/mcp/server.py` serves built-in tools; `bethy/mcp/registry.py` stores launch commands. To register another local stdio server, run `.venv/bin/bethy-registry add NAME EXECUTABLE [ARGS...]`; `remove NAME` removes it. BETHY's own `check_attendance` and `recall_memory` MCP tools are policy-gated through the Rust router; `list_sites` is a plain local read with no policy check. Clients using an exported catalog must enforce their own permissions. BETHY's WhatsApp dispatch does not plan, mint, or invoke arbitrary catalog tools on its own.
 
 [Pomerado](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) generates local site MCP tools. [Parse.bot](https://www.ycombinator.com/companies/parse-bot) instead hosts APIs derived from website network calls; its reported speedup is a provider claim, not a BETHY measurement. Parse needs an account and API key and is not connected here.
 
-## Local UI (planned)
+## Local UI
 
-BETHY's interface is WhatsApp today; there is no dashboard yet. The planned UI is a **local-first Next.js web app** for Linux and macOS — not a native desktop app — because the core already runs as local Python/MCP services and a UI only needs a thin localhost API in front of them. It will bind `127.0.0.1` only, never return secret values to the browser, and show explicit degraded/error states (registry recovered from backup, router down, bridge not paired) instead of failing silently. The WhatsApp message path will not depend on the UI. Rationale and slices: `docs/ENHANCEMENT_PLAN.md`.
+BETHY's interface is WhatsApp; alongside it there is now a **local-first Next.js dashboard** in `apps/web/` for Linux and macOS — not a native desktop app — because the core already runs as local Python/MCP services and a UI only needs a thin localhost API in front of them. It shows registry status/health and MCP registry list/detail views with explicit loading, empty, degraded, and error states (API down, registry recovered from backup, corrupt catalog). It is read-only: mutations stay on the `bethy-registry` CLI.
+
+Run both loopback-only processes, then open <http://127.0.0.1:3100>:
+
+```bash
+.venv/bin/bethy-ui-api   # read-only localhost API on 127.0.0.1:8765
+cd apps/web && npm install && npm run dev   # dashboard on 127.0.0.1:3100
+```
+
+Both bind `127.0.0.1` only and reject non-loopback `Host` headers; the API refuses a non-loopback `BETHY_UI_API_HOST`, and the dashboard refuses a non-loopback `BETHY_API_URL`. No secret values reach the browser: launch arguments are withheld, `requires_env` is names-only, and filesystem paths are scrubbed. The WhatsApp message path does not depend on the UI. Details: `apps/web/README.md`; rationale and slices: `docs/ENHANCEMENT_PLAN.md`.
 
 ## Fallbacks and recovery
 
