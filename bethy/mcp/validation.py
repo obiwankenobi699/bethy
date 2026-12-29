@@ -64,6 +64,11 @@ TRUST_LEVELS = frozenset({"builtin", "local", "untrusted"})
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 _ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 _TOOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,127}$")
+_BARE_COMMAND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+#: Characters that only mean something to a shell. A registry command is
+#: executed directly, never through a shell, so their presence means the
+#: entry was written for a shell (or is an injection attempt).
+_SHELL_METACHARS = frozenset(";|&$`<>\n\r")
 
 #: Field names that would hold a plaintext secret. Their presence is
 #: rejected outright; ``requires_env`` (names only) is the supported
@@ -152,10 +157,25 @@ def validate_server_entry(name: object, entry: object) -> list[str]:
 
     if "command" not in entry:
         issues.append(f"{label}: missing required field 'command'")
-    else:
-        _check_string(
-            issues, f"{label}.command", entry["command"], MAX_COMMAND_LENGTH
-        )
+    elif _check_string(
+        issues, f"{label}.command", entry["command"], MAX_COMMAND_LENGTH
+    ):
+        command = entry["command"]
+        if any(char in _SHELL_METACHARS for char in command):
+            issues.append(
+                f"{label}.command contains shell metacharacters; "
+                "commands run directly, never through a shell"
+            )
+        elif "/" in command and not command.startswith("/"):
+            issues.append(
+                f"{label}.command {command!r} is a relative path; use an "
+                "absolute path or a bare program name"
+            )
+        elif "/" not in command and not _BARE_COMMAND_RE.match(command):
+            issues.append(
+                f"{label}.command {command!r} is not a bare program name "
+                "or an absolute path"
+            )
 
     if "args" in entry:
         for argument in _check_string_list(
@@ -175,9 +195,12 @@ def validate_server_entry(name: object, entry: object) -> list[str]:
         )
 
     if "requires_env" in entry:
-        for env_name in _check_string_list(
+        env_names = _check_string_list(
             issues, f"{label}.requires_env", entry["requires_env"], 32, 128
-        ):
+        )
+        if len(set(env_names)) != len(env_names):
+            issues.append(f"{label}.requires_env contains duplicates")
+        for env_name in env_names:
             if not _ENV_NAME_RE.match(env_name):
                 issues.append(
                     f"{label}: requires_env entry {env_name!r} is not an "
@@ -185,9 +208,12 @@ def validate_server_entry(name: object, entry: object) -> list[str]:
                 )
 
     if "tools" in entry:
-        for tool in _check_string_list(
+        tools = _check_string_list(
             issues, f"{label}.tools", entry["tools"], MAX_TOOLS, 128
-        ):
+        )
+        if len(set(tools)) != len(tools):
+            issues.append(f"{label}.tools contains duplicates")
+        for tool in tools:
             if not _TOOL_RE.match(tool):
                 issues.append(f"{label}: tool name {tool!r} is not valid")
 
@@ -208,7 +234,18 @@ def validate_server_entry(name: object, entry: object) -> list[str]:
         issues.append(
             f"{label}: trust must be one of {', '.join(sorted(TRUST_LEVELS))}"
         )
+    elif entry.get("trust") == "builtin" and name != "bethy":
+        # 'builtin' means "ships with BETHY"; another entry claiming it
+        # is impersonation, however it got into the file.
+        issues.append(f"{label}: only the built-in 'bethy' server may be 'builtin'")
+    elif name == "bethy" and "trust" in entry and entry["trust"] != "builtin":
+        issues.append("bethy: the built-in server's trust is fixed at 'builtin'")
     return issues
+
+
+def is_valid_server_name(name: object) -> bool:
+    """True when name satisfies the registry's strict name rule."""
+    return isinstance(name, str) and bool(_NAME_RE.match(name))
 
 
 def validate_registry(registry: object) -> list[str]:
@@ -227,6 +264,19 @@ def validate_registry(registry: object) -> list[str]:
             f"registry has {len(servers)} servers, exceeding the "
             f"{MAX_SERVERS} limit"
         )
+    seen: dict[str, str] = {}
     for name in sorted(servers, key=str)[:MAX_SERVERS]:
+        if isinstance(name, str):
+            folded = name.casefold()
+            if folded in seen:
+                # 'Foo' and 'foo' are distinct JSON keys but the same
+                # server to a human and on case-insensitive filesystems;
+                # allowing both makes every later lookup ambiguous.
+                issues.append(
+                    f"server names {seen[folded]!r} and {name!r} differ "
+                    "only by case"
+                )
+            else:
+                seen[folded] = name
         issues.extend(validate_server_entry(name, servers[name]))
     return issues

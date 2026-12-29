@@ -124,3 +124,52 @@ def test_read_treats_schema_invalid_file_as_corruption(settings):
     )
     with pytest.raises(RegistryError, match="failed validation"):
         read_registry(settings)
+
+
+def test_case_only_duplicate_names_are_rejected():
+    issues = validate_registry(
+        {
+            "servers": {
+                "Foo": {"command": "/bin/true"},
+                "foo": {"command": "/bin/true"},
+            }
+        }
+    )
+    assert any("differ only by case" in issue for issue in issues)
+
+
+def test_duplicate_env_and_tool_entries_are_rejected():
+    entry = {
+        "command": "/bin/true",
+        "requires_env": ["OPENAI_API_KEY", "OPENAI_API_KEY"],
+        "tools": ["recall", "recall"],
+    }
+    issues = validate_server_entry("mine", entry)
+    assert any("requires_env contains duplicates" in i for i in issues)
+    assert any("tools contains duplicates" in i for i in issues)
+
+
+def test_builtin_trust_cannot_be_claimed_or_dropped():
+    claimed = validate_server_entry(
+        "mine", {"command": "/bin/true", "trust": "builtin"}
+    )
+    assert any("only the built-in" in issue for issue in claimed)
+    dropped = validate_server_entry(
+        "bethy", {"command": "/bin/true", "trust": "local"}
+    )
+    assert any("fixed at 'builtin'" in issue for issue in dropped)
+    # Legacy bethy entry without trust stays valid.
+    assert validate_server_entry("bethy", {"command": "/bin/true"}) == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["./run.sh", "../run.sh", "bin/run", "~/run", "node; rm -rf /", "a|b", ""],
+)
+def test_shell_or_relative_commands_are_rejected(command):
+    assert validate_server_entry("mine", {"command": command})
+
+
+@pytest.mark.parametrize("command", ["node", "python3.11", "/usr/bin/node"])
+def test_bare_and_absolute_commands_are_accepted(command):
+    assert validate_server_entry("mine", {"command": command}) == []
