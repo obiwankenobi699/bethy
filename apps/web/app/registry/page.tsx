@@ -116,8 +116,18 @@ export default async function RegistryPage({
             {hasFilters ? " matching" : " registered"} · registry{" "}
             <StatusBadge status={result.data.health.status} />
           </p>
-          <table className="registry">
-            <thead>
+          <div
+            className="table-scroll"
+            role="region"
+            aria-label="MCP registry servers"
+            tabIndex={0}
+          >
+            <table className="registry">
+              <caption className="sr-only">
+                MCP servers registered on this machine, with status, trust,
+                command, tools, and required environment variable names
+              </caption>
+              <thead>
               <tr>
                 <th scope="col">Name</th>
                 <th scope="col">Status</th>
@@ -160,8 +170,9 @@ export default async function RegistryPage({
                   </tr>
                 );
               })}
-            </tbody>
-          </table>
+              </tbody>
+            </table>
+          </div>
         </>
       )}
     </section>
