@@ -135,3 +135,57 @@ def validate_registry_file(settings: Settings | None = None) -> dict:
         }
     issues = validate_registry(registry)
     return {"path": str(path), "present": True, "valid": not issues, "issues": issues}
+
+
+def doctor_hints(report: dict) -> list[str]:
+    """Actionable next steps for a health report, in owner language.
+
+    Hints name the exact command to run; they never include launch
+    arguments or secret values.
+    """
+    hints = []
+    if "error" in report:
+        hints.append(
+            "Registry is unreadable and no usable backup exists: fix the "
+            "file, or delete it and run `bethy-registry sync`."
+        )
+        return hints
+    if not report["registry_present"]:
+        hints.append(
+            "No registry file yet: run `bethy-registry sync` to build "
+            "the catalog, or `bethy-registry add` for one server."
+        )
+    for server in report["servers"]:
+        name = server["name"]
+        if server["status"] == "error":
+            hints.append(
+                f"{name}: entry is invalid ({'; '.join(server['issues'])}); "
+                f"fix it or `bethy-registry remove {name}`."
+            )
+        elif server["status"] == "disabled":
+            hints.append(
+                f"{name}: disabled; `bethy-registry enable {name}` to use it."
+            )
+        elif not server["command_exists"]:
+            hints.append(
+                f"{name}: command {server['command']} does not exist; "
+                "reinstall it, re-add the server, or disable it."
+            )
+        elif not server["command_executable"]:
+            hints.append(
+                f"{name}: command {server['command']} is not executable; "
+                "check its permissions or re-add the server."
+            )
+        elif server["trust"] == "untrusted":
+            hints.append(
+                f"{name}: trust is 'untrusted'; review it, then "
+                f"`bethy-registry trust {name} local` to promote it."
+            )
+        if server["requires_env"]:
+            hints.append(
+                f"{name}: needs {', '.join(server['requires_env'])} in the "
+                "MCP client's environment (values never go in the registry)."
+            )
+    if report["status"] == "ok" and not hints:
+        hints.append("Catalog is healthy; nothing to do.")
+    return hints

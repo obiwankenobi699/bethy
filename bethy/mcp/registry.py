@@ -415,6 +415,10 @@ def main() -> None:
         "validate", help="validate the live registry file as it sits on disk"
     )
     validate.add_argument("--json", action="store_true", dest="as_json")
+    doctor = commands.add_parser(
+        "doctor", help="health report plus actionable fix hints"
+    )
+    doctor.add_argument("--json", action="store_true", dest="as_json")
     sync = commands.add_parser("sync")
     sync.add_argument("root", nargs="?", default=None)
     add = commands.add_parser("add")
@@ -435,8 +439,12 @@ def main() -> None:
     settings = load_settings()
     # health/validate are pure reads and report corruption as a
     # status instead of raising; they never launch a server.
-    if args.command in ("health", "validate"):
-        from bethy.mcp.health import registry_health, validate_registry_file
+    if args.command in ("health", "validate", "doctor"):
+        from bethy.mcp.health import (
+            doctor_hints,
+            registry_health,
+            validate_registry_file,
+        )
 
         if args.command == "validate":
             result = validate_registry_file(settings)
@@ -452,6 +460,8 @@ def main() -> None:
                 raise SystemExit(1)
             return
         report = registry_health(settings)
+        if args.command == "doctor":
+            report = {**report, "hints": doctor_hints(report)}
         if args.as_json:
             print(json.dumps(report, indent=2))
         else:
@@ -469,6 +479,8 @@ def main() -> None:
                     print(f"  issue: {issue}", file=sys.stderr)
             if not report["servers"] and "error" not in report:
                 print("No MCP servers registered")
+            for hint in report.get("hints", []):
+                print(f"hint: {hint}")
         if report["status"] == "error":
             raise SystemExit(1)
         return
