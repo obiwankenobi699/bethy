@@ -182,6 +182,8 @@ def register_builtin(python: Path, settings: Settings | None = None) -> None:
         "args": ["-m", "bethy.mcp.server"],
         "transport": "stdio",
         "tools": ["list_sites", "check_attendance", "recall_memory"],
+        "enabled": True,
+        "trust": "builtin",
     }
     write_registry(registry, settings)
 
@@ -202,6 +204,8 @@ def register_pomerado(source: Path, root: Path, settings: Settings | None = None
         "transport": "stdio",
         "requires_env": ["OPENAI_API_KEY"],
         "source": str(source.resolve()),
+        "enabled": True,
+        "trust": "local",
     }
     write_registry(registry, settings)
     return True
@@ -257,6 +261,8 @@ def sync_integrations(root: Path, settings: Settings | None = None) -> list[str]
                 else [str(launcher.resolve())],
                 "transport": "stdio",
                 "source": SYNC_SOURCE,
+                "enabled": True,
+                "trust": "local",
             }
             found.append(name)
     elif root.is_dir():
@@ -283,9 +289,16 @@ def export_registry(registry: dict) -> dict:
     exported = {}
     for name, entry in registry.get("servers", {}).items():
         server = {"command": entry["command"], "args": entry.get("args", [])}
-        for key in ("transport", "requires_env", "source", "tools"):
+        for key in ("requires_env", "source", "tools", "description"):
             if key in entry:
                 server[key] = entry[key]
+        # Defaults are explicit in the export: a client must never
+        # have to guess transport, enabled state, or trust.
+        server["transport"] = entry.get("transport", "stdio")
+        server["enabled"] = entry.get("enabled", True)
+        server["trust"] = entry.get(
+            "trust", "builtin" if name == "bethy" else "local"
+        )
         exported[name] = server
     return {"mcpServers": exported}
 
@@ -297,7 +310,8 @@ def _default_integrations_root() -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Manage BETHY's local MCP catalog")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("list")
+    list_command = commands.add_parser("list")
+    list_command.add_argument("--json", action="store_true", dest="as_json")
     commands.add_parser("export")
     health = commands.add_parser(
         "health", help="report catalog health without launching servers"
@@ -374,7 +388,15 @@ def main() -> None:
         registry = read_registry(settings)
         servers = registry.setdefault("servers", {})
         if args.command == "list":
-            print("\n".join(sorted(servers)) or "No MCP servers registered")
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {"servers": sorted(servers), "count": len(servers)},
+                        indent=2,
+                    )
+                )
+            else:
+                print("\n".join(sorted(servers)) or "No MCP servers registered")
         elif args.command == "export":
             print(json.dumps(export_registry(registry), indent=2))
         elif args.command == "add":
@@ -389,7 +411,11 @@ def main() -> None:
             if not executable.is_file() or not os.access(executable, os.X_OK):
                 parser.error("executable must be an existing local program")
             servers[args.name] = {
-                "command": str(executable), "args": args.arguments, "transport": "stdio"
+                "command": str(executable),
+                "args": args.arguments,
+                "transport": "stdio",
+                "enabled": True,
+                "trust": "local",
             }
             write_registry(registry, settings)
         elif args.command == "remove":
@@ -399,6 +425,11 @@ def main() -> None:
                 parser.error("server not found")
             write_registry(registry, settings)
     except RegistryError as error:
+        if getattr(args, "as_json", False):
+            # Machine-readable error for the UI/scripts; the human
+            # form below stays byte-stable for existing callers.
+            print(json.dumps({"error": str(error)}), file=sys.stderr)
+            raise SystemExit(1) from error
         raise SystemExit(f"error: {error}") from error
 
 

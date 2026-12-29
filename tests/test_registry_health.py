@@ -124,3 +124,30 @@ def test_cli_validate_exit_codes(monkeypatch, settings, capsys):
         _run_cli(monkeypatch, settings, ["validate", "--json"])
     assert caught.value.code == 1
     assert json.loads(capsys.readouterr().out)["valid"] is False
+
+
+def test_export_makes_defaults_explicit(settings):
+    from bethy.mcp.registry import export_registry
+
+    exported = export_registry(
+        {"servers": {"mine": {"command": "/bin/true", "args": []}}}
+    )["mcpServers"]["mine"]
+    assert exported["transport"] == "stdio"
+    assert exported["enabled"] is True
+    assert exported["trust"] == "local"
+
+
+def test_cli_list_json_and_structured_error(monkeypatch, settings, capsys):
+    write_registry(
+        {"servers": {"mine": {"command": "/bin/true", "args": []}}}, settings
+    )
+    _run_cli(monkeypatch, settings, ["list", "--json"])
+    assert json.loads(capsys.readouterr().out) == {
+        "servers": ["mine"],
+        "count": 1,
+    }
+    registry_path(settings).write_text("{corrupt")
+    with pytest.raises(SystemExit) as caught:
+        _run_cli(monkeypatch, settings, ["list", "--json"])
+    assert caught.value.code == 1
+    assert "error" in json.loads(capsys.readouterr().err)
