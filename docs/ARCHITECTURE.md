@@ -8,7 +8,8 @@ the system behaves, this file wins — and the other file has a bug.
 BETHY (**B**ot for **E**veryday **T**asks, **H**elping **Y**ou) is an
 owner-only WhatsApp assistant for two things: attendance lookup on
 configured web portals, and explicit local memory (notes the owner
-tells it to remember). There is no LLM, no planner, and no dashboard.
+tells it to remember). There is no LLM and no planner; a local-first Next.js UI is planned
+(`docs/ENHANCEMENT_PLAN.md`) but not present yet.
 Commands are routed deterministically.
 
 ## Message flow
@@ -231,14 +232,59 @@ site.
 
 `bethy/mcp/registry.py` manages `data/mcp_registry.json`, the
 catalog of local MCP servers (console script `bethy-registry`, with
-`list` / `export` / `sync` / `add` / `remove`). `list` and `export`
-are pure reads; `export` preserves all entry fields. `sync`
-reconciles entries managed from the Pomerado integrations directory
-(deletions included), never overwrites a manually added server, and
-registers nothing when no Node/mise runtime exists. Writes are
-atomic (temporary file + replace, mode 0600, previous file kept as
-`.bak`); a corrupt registry is recovered from the backup or reported
-as an actionable `RegistryError`, never a traceback.
+`list` / `show` / `export` / `import` / `sync` / `add` / `remove` /
+`health` / `doctor` / `validate` / `enable` / `disable` / `trust`). `list`,
+`show`, `export`, `health`, `doctor`, and `validate` are pure reads;
+`list` filters by search text, enabled state, trust, tool, and
+declared env names (`bethy/mcp/query.py`), and summaries withhold
+launch arguments. `enable`/`disable`/`trust` are idempotent,
+validated writes; the built-in entry's `builtin` trust is fixed and
+unclaimable by others. `bethy/mcp/api.py` is the structured
+(`ok` / `error.code`) facade the planned UI service will call — it
+never raises for expected registry problems and never returns launch
+arguments or secret values; `export` preserves all entry fields and makes defaults
+(transport, enabled, trust) explicit. `sync` reconciles entries
+managed from the Pomerado integrations directory (deletions
+included), never overwrites a manually added server, and registers
+nothing when no Node/mise runtime exists.
+
+Because entries name executables, the catalog is validated like
+security-sensitive configuration (`bethy/mcp/validation.py`): strict
+server names, allowlisted fields, `stdio`-only transport, bounded
+strings/lists, environment-variable *names* only in `requires_env`,
+and rejection of plaintext secret-looking values. Invalid entries are
+refused on write and treated as corruption on read. Entries carry
+`enabled` and `trust` (`builtin` / `local` / `untrusted`) metadata;
+legacy entries without them load with defaults applied on read.
+
+Writes are atomic (unique temporary file + fsync + replace, mode
+0600) and keep the last *good* state as `.bak` — a corrupt current
+file never overwrites a good backup, the backup and any recovery
+restore are written with the same atomic replace (a planted symlink
+is replaced, never followed), and mutating operations serialize on a
+`flock` beside the registry so concurrent read-modify-write cycles
+cannot lose each other's updates. Duplicate JSON keys and invalid
+UTF-8 are corruption, not last-value-wins. A corrupt,
+schema-invalid, oversized, or missing registry recovers from that
+last-known-good copy (logged, never silent), or is reported as an
+actionable `RegistryError`, never a traceback.
+`bethy/mcp/health.py` reports per-server status (command
+present/executable, trust, enabled, missing declared env names,
+validation issues), whether the live file is valid, whether the
+backup is valid, and whether this read recovered from the backup,
+plus an overall ok/degraded/error — without launching anything;
+`doctor` adds actionable fix hints naming the exact command to run.
+This is the surface the planned local Next.js UI will read (see
+`docs/ENHANCEMENT_PLAN.md`).
+
+`export` validates before emitting and can write the document to a
+file atomically (`--output`, mode 0600, no overwrite without
+`--force`, symlink destinations refused). `import` is the reverse
+and grants nothing: the document is validated whole and applied
+all-or-nothing under the lock, the built-in entry cannot be
+imported, conflicts (including case-only name differences) follow
+`--on-conflict fail|skip|replace`, and new entries land disabled at
+the caller's trust level regardless of claims in the file.
 
 ## Setup and service updates
 

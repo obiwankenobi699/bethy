@@ -272,3 +272,19 @@ def test_write_is_atomic_and_private(settings):
     mode = stat.S_IMODE(os.stat(path).st_mode)
     assert mode == 0o600
     assert not path.with_suffix(".tmp").exists()
+
+
+def test_add_accepts_hyphenated_names_and_refuses_case_clash(
+    monkeypatch, settings, tmp_path
+):
+    executable = tmp_path / "tool"
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    _run_cli(monkeypatch, settings, ["add", "my-tool", str(executable)])
+    assert "my-tool" in read_registry(settings)["servers"]
+    with pytest.raises(SystemExit, match="already registered"):
+        _run_cli(monkeypatch, settings, ["add", "MY-TOOL", str(executable)])
+    with pytest.raises(SystemExit, match="simple name"):
+        _run_cli(monkeypatch, settings, ["add", "bad name!", str(executable)])
+    with pytest.raises(SystemExit, match="cannot be removed"):
+        _run_cli(monkeypatch, settings, ["remove", "bethy"])

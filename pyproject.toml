@@ -22,6 +22,7 @@ bethy = "bethy.transports.cloud_api:main"
 bethy-credentials = "bethy.credentials:main"
 bethy-bridge = "bethy.transports.bridge_reader:main"
 bethy-registry = "bethy.mcp.registry:main"
+bethy-ui-api = "bethy.ui_api:main"
 
 [tool.setuptools.packages.find]
 include = ["bethy*"]

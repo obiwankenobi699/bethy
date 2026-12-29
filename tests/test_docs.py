@@ -61,4 +61,9 @@ def test_agents_guide_matches_reality():
     assert "python -m pytest" in agents
     assert "active runtime policy" in agents
     assert "No test framework" not in agents
-    assert "dashboard" not in agents.lower().replace("no dashboard", "")
+    # The local dashboard exists now: AGENTS.md must point at it and
+    # keep its loopback-only, out-of-message-path constraints.
+    assert "apps/web" in agents
+    assert "bethy-ui-api" in agents
+    assert "loopback" in agents.lower()
+    assert (ROOT / "apps" / "web" / "package.json").is_file()

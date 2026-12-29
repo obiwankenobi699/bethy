@@ -1,17 +1,18 @@
 # BETHY — Bot for Everyday Tasks, Helping You
 
-BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit local memory. It receives messages through either Meta's official Cloud API or a local Go bridge for a personal linked account. A persistent Rust router (`bethy-router`) routes commands and applies `policy.yaml`; Python handles attendance reads, encrypted credentials, memory, and replies. Website MCP generation is available through the included Pomerado source. How the system fits together is documented in `docs/ARCHITECTURE.md`; the earlier design study is preserved as history in `docs/history/2026-11-26-hermes-design-study.md`.
+BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit local memory. It receives messages through either Meta's official Cloud API or a local Go bridge for a personal linked account. A persistent Rust router (`bethy-router`) routes commands and applies `policy.yaml`; Python handles attendance reads, encrypted credentials, memory, and replies. Website MCP generation is available through the included Pomerado source. How the system fits together is documented in `docs/ARCHITECTURE.md`; the earlier design study is preserved as history in `docs/history/2026-11-26-hermes-design-study.md`. Ongoing enhancement work (a local-first Next.js UI, MCP registry hardening, and stronger fallbacks) is planned in `docs/ENHANCEMENT_PLAN.md`, and the staged manual test checklist lives in `docs/TESTING.md`.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
 | `bethy/` | Python package: transports, dispatch, store, credentials, attendance, and MCP server/registry |
+| `apps/web/` | Local-first Next.js dashboard (status/health + MCP registry views), loopback-only |
 | `router/` | Rust command router and policy gate (crate `bethy-router`) |
 | `services/site_mcp/` | Pomerado source for generating website MCP integrations |
 | `services/whatsapp_bridge/` | WhatsApp bridge source for a personal linked account |
 | `scripts/` | Local setup (`setup.py` + `build_steps.py`) and service source updates (`update_services.py`) |
-| `docs/` | `ARCHITECTURE.md` (single source of truth) and `history/` (superseded design study) |
+| `docs/` | `ARCHITECTURE.md` (single source of truth), `TESTING.md` (staged test checklist), `ENHANCEMENT_PLAN.md` (UI/registry roadmap), and `history/` (superseded design study) |
 | `tests/` | Python test suite (pytest) |
 | `data/`, `integrations/` | Ignored runtime state and generated site integrations |
 
@@ -101,15 +102,44 @@ With one site profile, `check attendance` can omit the site name. Attendance rea
 Setup registers BETHY's own stdio MCP server and the source-built Pomerado minter in `data/mcp_registry.json`. BETHY's server offers `list_sites`, `check_attendance`, and `recall_memory`. Inspect or export the catalog with:
 
 ```sh
-.venv/bin/bethy-registry list
-.venv/bin/bethy-registry export
+.venv/bin/bethy-registry list [--search TEXT] [--enabled|--disabled] [--trust LEVEL] [--tool NAME] [--details]
+.venv/bin/bethy-registry show NAME [--full]   # one server; launch args only with --full
+.venv/bin/bethy-registry export [--output FILE [--force]]
+.venv/bin/bethy-registry import FILE|- [--on-conflict fail|skip|replace] [--trust local|untrusted]
+.venv/bin/bethy-registry health        # per-server status, launches nothing
+.venv/bin/bethy-registry doctor        # health plus actionable fix hints
+.venv/bin/bethy-registry validate      # schema-check the live catalog file
+.venv/bin/bethy-registry enable|disable NAME  # reversible; entry stays recorded
+.venv/bin/bethy-registry trust NAME local|untrusted
 ```
 
-`export` prints standard `mcpServers` JSON for a compatible client. Pomerado starts from `services/site_mcp/dist/` and offers tools to mint website integrations. Give its process `OPENAI_API_KEY` through the MCP client's environment; minting makes paid model calls. Follow [Pomerado's getting-started guide](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) for the client-specific connection and mint prompts. A completed integration is written under ignored `integrations/`; refresh the catalog with `.venv/bin/bethy-registry sync`. Its generated `mcp.mjs` and `mcp.json` are then registered as a local server.
+`export` prints standard `mcpServers` JSON for a compatible client (or writes it atomically, mode `0600`, with `--output`; existing files need `--force`). `import` reads such a document back: it is validated as a whole and applied all-or-nothing, name conflicts fail unless `--on-conflict` says otherwise, the built-in entry cannot be imported, and new entries always start **disabled** with the `--trust` level (default `untrusted`) — trust/enablement claims inside the file are ignored, so review, then `enable`/`trust` each server yourself. The catalog is schema-validated on every read and write (strict names, `stdio` transport only, no plaintext secrets — declare variable names in `requires_env` instead), entries carry `enabled`/`trust` metadata, and `list`/`show`/`health`/`doctor`/`validate`/`enable`/`disable`/`trust` accept `--json` (errors carry a stable `code`) for scripts and the local UI. Summaries withhold launch arguments; the built-in server's `builtin` trust is fixed and no other entry may claim it. Pomerado starts from `services/site_mcp/dist/` and offers tools to mint website integrations. Give its process `OPENAI_API_KEY` through the MCP client's environment; minting makes paid model calls. Follow [Pomerado's getting-started guide](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) for the client-specific connection and mint prompts. A completed integration is written under ignored `integrations/`; refresh the catalog with `.venv/bin/bethy-registry sync`. Its generated `mcp.mjs` and `mcp.json` are then registered as a local server.
 
 `bethy/mcp/server.py` serves built-in tools; `bethy/mcp/registry.py` stores launch commands. To register another local stdio server, run `.venv/bin/bethy-registry add NAME EXECUTABLE [ARGS...]`; `remove NAME` removes it. BETHY's own `check_attendance` and `recall_memory` MCP tools are policy-gated through the Rust router; `list_sites` is a plain local read with no policy check. Clients using an exported catalog must enforce their own permissions. BETHY's WhatsApp dispatch does not plan, mint, or invoke arbitrary catalog tools on its own.
 
 [Pomerado](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) generates local site MCP tools. [Parse.bot](https://www.ycombinator.com/companies/parse-bot) instead hosts APIs derived from website network calls; its reported speedup is a provider claim, not a BETHY measurement. Parse needs an account and API key and is not connected here.
+
+## Local UI
+
+BETHY's interface is WhatsApp; alongside it there is now a **local-first Next.js dashboard** in `apps/web/` for Linux and macOS — not a native desktop app — because the core already runs as local Python/MCP services and a UI only needs a thin localhost API in front of them. It shows registry status/health and MCP registry list/detail views with explicit loading, empty, degraded, and error states (API down, registry recovered from backup, corrupt catalog). It is read-only: mutations stay on the `bethy-registry` CLI.
+
+Run both loopback-only processes, then open <http://127.0.0.1:3100>:
+
+```bash
+.venv/bin/bethy-ui-api   # read-only localhost API on 127.0.0.1:8765
+cd apps/web && npm install && npm run dev   # dashboard on 127.0.0.1:3100
+```
+
+Both bind `127.0.0.1` only and reject non-loopback `Host` headers; the API refuses a non-loopback `BETHY_UI_API_HOST`, and the dashboard refuses a non-loopback `BETHY_API_URL`. No secret values reach the browser: launch arguments are withheld, `requires_env` is names-only, and filesystem paths are scrubbed. The WhatsApp message path does not depend on the UI. Details: `apps/web/README.md`; rationale and slices: `docs/ENHANCEMENT_PLAN.md`.
+
+## Fallbacks and recovery
+
+BETHY prefers a specific, actionable failure over a silent one:
+
+- **MCP registry**: writes are atomic (temp file, `0600`, rename) and keep a last-known-good `data/mcp_registry.json.bak`. A corrupt registry is recovered from that backup and the recovery is logged; if both copies are unreadable, the CLI reports exactly how to fix or reset it instead of printing a traceback.
+- **Attendance**: portal login failures, unexpected redirects, and timeouts return typed, secret-free replies naming the next step (for example re-saving the login with `bethy-credentials set <site>`).
+- **Policy**: actions the router marks `ASK` do not execute — there is no approval flow yet, and BETHY says so rather than pretending.
+- **Setup**: prerequisites are checked before anything mutates (`python scripts/setup.py --check` changes nothing), and the optional Pomerado step degrades to a warning with a working core.
 
 ## Updating service source
 
