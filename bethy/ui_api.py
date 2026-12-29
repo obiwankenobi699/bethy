@@ -8,8 +8,10 @@ only bridge, and it is deliberately narrow:
   address, and every request must carry a loopback ``Host`` header, so
   a DNS-rebinding page in the owner's browser cannot reach it either.
   There is no CORS: the browser never calls this service directly.
-- **Read-only.** Only ``GET`` routes exist. Registry mutations stay on
-  the ``bethy-registry`` CLI paths for now.
+- **Read-only.** Only ``GET`` routes exist: registry overview/detail,
+  memory recall, and system configuration status. Registry mutations
+  stay on the ``bethy-registry`` CLI paths for now, and memory
+  remember/forget stay on WhatsApp.
 - **No secrets, no local paths.** Payloads come from
   :mod:`bethy.mcp.api` (launch arguments withheld, ``requires_env``
   names only) and are then scrubbed of filesystem-path fields
@@ -25,6 +27,7 @@ from fastapi.responses import JSONResponse
 
 from bethy.config import Settings, load_settings
 from bethy.mcp.api import registry_overview, server_detail
+from bethy.ui_status import memory_overview, system_overview
 
 #: Fields that describe this machine's filesystem layout. The dashboard
 #: does not need them, so they never cross the HTTP boundary.
@@ -137,6 +140,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }:
             status = 400
         return JSONResponse(status_code=status, content=overview)
+
+    @app.get("/api/memory")
+    def memory(q: str = "") -> JSONResponse:
+        body = memory_overview(get_settings(), q)
+        # An overlong query is the caller's mistake (400); a missing
+        # or unreadable database is a dashboard state (200) the UI
+        # renders as an explicit empty/error panel.
+        status = (
+            400
+            if not body["ok"]
+            and body.get("error", {}).get("code") == "invalid_request"
+            else 200
+        )
+        return JSONResponse(status_code=status, content=body)
+
+    @app.get("/api/system")
+    def system() -> JSONResponse:
+        # Booleans and site names only; see bethy/ui_status.py.
+        return JSONResponse(content=system_overview(get_settings()))
 
     @app.get("/api/registry/{name}")
     def registry_server(name: str) -> JSONResponse:

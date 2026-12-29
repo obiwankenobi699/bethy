@@ -86,3 +86,62 @@ export interface RegistryFilters {
   tool?: string;
   requiresEnv?: string;
 }
+
+/** One explicit memory note, as shown on the memory page. */
+export interface MemoryNote {
+  id: number;
+  note: string;
+  truncated: boolean;
+}
+
+/**
+ * Memory recall result. `databasePresent: false` means BETHY has not
+ * created its database yet — a normal first-run state, distinct from
+ * an empty memory list. `total` counts all notes so the UI can tell
+ * "nothing saved" from "no matches for this search".
+ */
+export interface MemoryOverview {
+  ok: boolean;
+  query: string;
+  databasePresent: boolean;
+  total: number;
+  count: number;
+  memories: MemoryNote[];
+  error: { code: string; message: string } | null;
+}
+
+/**
+ * Component configuration state for the status page. Booleans and
+ * site names only — no URLs, paths, phone numbers, or secret values
+ * exist in this shape. "Configured" means the local settings are in
+ * place; it does not probe whether a service is currently running.
+ */
+export interface SystemStatus {
+  ok: boolean;
+  sites: {
+    configured: boolean;
+    valid: boolean;
+    count: number;
+    names: string[];
+    error: string | null;
+  };
+  router: {
+    policyPresent: boolean;
+    binaryPresent: boolean;
+    binaryExecutable: boolean;
+  };
+  bridge: {
+    ownerConfigured: boolean;
+    databasePresent: boolean;
+    urlLoopback: boolean;
+    configured: boolean;
+  };
+  whatsappCloud: {
+    ownerConfigured: boolean;
+    configured: boolean;
+  };
+  storage: {
+    dataDirPresent: boolean;
+    databasePresent: boolean;
+  };
+}

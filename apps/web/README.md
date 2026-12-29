@@ -2,8 +2,9 @@
 
 Local-first Next.js web app for Linux and macOS — not a native desktop
 app. It is an observer/control panel for the BETHY running on this
-machine: registry status/health, MCP registry list and detail views,
-with explicit loading, empty, degraded, and error states.
+machine: registry status/health, a system configuration panel, MCP
+registry list and detail views, and memory recall — with explicit
+loading, empty, degraded, validation, and error states.
 
 ## Run it
 
@@ -36,7 +37,9 @@ never depends on either process.
   rendering, dropping unknown fields. Credentials stay in the
   encrypted store and are entered only through `bethy-credentials`.
 - **Read-only.** There are no mutation routes. Enable/disable and
-  trust changes stay on the `bethy-registry` CLI.
+  trust changes stay on the `bethy-registry` CLI; memory
+  remember/forget stay on WhatsApp. Memory recall opens the SQLite
+  file read-only and never creates the database.
 - **Local config only.** `BETHY_API_URL` (see `.env.example`) may move
   the API port but must remain a loopback `http://` origin; anything
   else is a configuration error shown in the UI, never proxied to.
@@ -44,7 +47,8 @@ never depends on either process.
 ## Checks
 
 ```bash
-npm test           # vitest: config, payload sanitising, host guard, states
+npm test           # vitest: config, payload sanitising, host guard, states,
+                   # memory/system normalisers and panels
 npm run typecheck  # tsc --noEmit
 npm run lint       # eslint (Next core-web-vitals)
 npm run build      # production build
