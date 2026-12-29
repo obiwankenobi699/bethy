@@ -423,6 +423,14 @@ def main() -> None:
     add.add_argument("arguments", nargs="*")
     remove = commands.add_parser("remove")
     remove.add_argument("name")
+    for verb in ("enable", "disable"):
+        command = commands.add_parser(verb, help=f"{verb} a registered server")
+        command.add_argument("name")
+        command.add_argument("--json", action="store_true", dest="as_json")
+    trust = commands.add_parser("trust", help="set a server's trust level")
+    trust.add_argument("name")
+    trust.add_argument("level", choices=sorted(TRUST_LEVELS))
+    trust.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args()
     settings = load_settings()
     # health/validate are pure reads and report corruption as a
@@ -587,6 +595,23 @@ def main() -> None:
                 "trust": "local",
             }
             write_registry(registry, settings)
+        elif args.command in ("enable", "disable"):
+            result = set_enabled(
+                args.name, args.command == "enable", settings
+            )
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                state = "enabled" if result["enabled"] else "disabled"
+                suffix = "" if result["changed"] else " (already)"
+                print(f"{result['name']}: {state}{suffix}")
+        elif args.command == "trust":
+            result = set_trust(args.name, args.level, settings)
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                suffix = "" if result["changed"] else " (already)"
+                print(f"{result['name']}: trust={result['trust']}{suffix}")
         elif args.command == "remove":
             if args.name == "bethy":
                 parser.error("the built-in BETHY server cannot be removed")
@@ -597,7 +622,10 @@ def main() -> None:
         if getattr(args, "as_json", False):
             # Machine-readable error for the UI/scripts; the human
             # form below stays byte-stable for existing callers.
-            print(json.dumps({"error": str(error)}), file=sys.stderr)
+            print(
+                json.dumps({"error": str(error), "code": error.code}),
+                file=sys.stderr,
+            )
             raise SystemExit(1) from error
         raise SystemExit(f"error: {error}") from error
 
