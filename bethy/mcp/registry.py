@@ -444,13 +444,30 @@ def set_trust(name: str, trust: str, settings: Settings | None = None) -> dict:
 
 
 def export_registry(registry: dict) -> dict:
-    """The standard mcpServers document, preserving every stored field."""
+    """The standard mcpServers document, preserving every stored field.
+
+    The registry is validated first: exporting an invalid catalog
+    would hand another client a launch list BETHY itself refuses, and
+    a missing command must be an actionable RegistryError, not a
+    KeyError. Lists are copied so mutating the export cannot mutate
+    the live registry, and servers are sorted for stable diffs.
+    """
+    issues = validate_registry(registry)
+    if issues:
+        shown = "; ".join(issues[:5])
+        if len(issues) > 5:
+            shown += f"; and {len(issues) - 5} more"
+        raise RegistryError(f"refusing to export an invalid registry: {shown}")
     exported = {}
-    for name, entry in registry.get("servers", {}).items():
-        server = {"command": entry["command"], "args": entry.get("args", [])}
+    for name, entry in sorted(registry.get("servers", {}).items()):
+        server = {
+            "command": entry["command"],
+            "args": list(entry.get("args", [])),
+        }
         for key in ("requires_env", "source", "tools", "description"):
             if key in entry:
-                server[key] = entry[key]
+                value = entry[key]
+                server[key] = list(value) if isinstance(value, list) else value
         # Defaults are explicit in the export: a client must never
         # have to guess transport, enabled state, or trust.
         server["transport"] = entry.get("transport", "stdio")
@@ -460,6 +477,32 @@ def export_registry(registry: dict) -> dict:
         )
         exported[name] = server
     return {"mcpServers": exported}
+
+
+def write_export(
+    destination: Path, registry: dict, force: bool = False
+) -> Path:
+    """Write the export document to a file, safely.
+
+    The export names launch commands and local paths, so the file is
+    mode 0600 like the registry itself. An existing file is never
+    overwritten without ``force``, and a symlink destination is
+    refused outright — following it could write the catalog over an
+    unrelated file, and replacing it would hide that it was a link.
+    The write itself is atomic (temp + fsync + rename).
+    """
+    destination = Path(destination).expanduser()
+    if destination.is_symlink():
+        raise RegistryError(
+            f"refusing to write export through symlink {destination}"
+        )
+    if destination.exists() and not force:
+        raise RegistryError(
+            f"{destination} already exists; pass --force to overwrite it"
+        )
+    document = json.dumps(export_registry(registry), indent=2) + "\n"
+    _atomic_write_bytes(destination, document.encode("utf-8"))
+    return destination
 
 
 def _default_integrations_root() -> Path:
@@ -495,7 +538,15 @@ def main() -> None:
         action="store_true",
         help="include launch arguments (local paths) in the output",
     )
-    commands.add_parser("export")
+    export = commands.add_parser("export")
+    export.add_argument(
+        "--output", help="write the export to this file instead of stdout"
+    )
+    export.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite --output if it already exists",
+    )
     health = commands.add_parser(
         "health", help="report catalog health without launching servers"
     )
@@ -676,7 +727,13 @@ def main() -> None:
                     or ("No MCP servers match" if filtered else "No MCP servers registered")
                 )
         elif args.command == "export":
-            print(json.dumps(export_registry(registry), indent=2))
+            if args.output:
+                written = write_export(
+                    Path(args.output), registry, force=args.force
+                )
+                print(f"Exported {len(servers)} server(s) to {written}")
+            else:
+                print(json.dumps(export_registry(registry), indent=2))
         elif args.command == "add":
             if not args.name.isidentifier() or args.name == "bethy":
                 parser.error("choose a simple name other than bethy")
