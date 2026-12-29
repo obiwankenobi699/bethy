@@ -59,3 +59,48 @@ export function RegistryErrorState({ message }: { message: string }) {
     </section>
   );
 }
+
+export function EmptyMemoryState({
+  databasePresent,
+}: {
+  databasePresent: boolean;
+}) {
+  return (
+    <section className="state">
+      <h2>No memories saved yet</h2>
+      <p>
+        {databasePresent
+          ? "BETHY's database exists but holds no notes. "
+          : "BETHY has not created its local database yet. "}
+        Send <span className="mono">remember &lt;fact&gt;</span> on WhatsApp
+        to save the first one, then reload this page. Viewing this page
+        creates nothing.
+      </p>
+    </section>
+  );
+}
+
+export function NoMemoryMatchesState({ query }: { query: string }) {
+  return (
+    <section className="state">
+      <h2>No memories match “{query}”</h2>
+      <p>
+        Every word in the search must appear in a note. Try fewer words, or{" "}
+        <Link href="/memory">clear the search</Link> to see the newest notes.
+      </p>
+    </section>
+  );
+}
+
+export function MemoryErrorState({ message }: { message: string }) {
+  return (
+    <section className="state state-error" role="alert">
+      <h2>Memory could not be read</h2>
+      <p>{message}</p>
+      <p>
+        Nothing was changed by viewing this page. Do not delete the
+        database to fix this — it also holds your saved site logins.
+      </p>
+    </section>
+  );
+}

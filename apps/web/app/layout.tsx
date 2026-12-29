@@ -20,6 +20,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           <nav aria-label="Dashboard">
             <Link href="/">Status</Link>
             <Link href="/registry">MCP registry</Link>
+            <Link href="/memory">Memory</Link>
           </nav>
           <span className="local-badge">local only · 127.0.0.1</span>
         </header>
