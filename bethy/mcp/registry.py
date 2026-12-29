@@ -26,10 +26,11 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from bethy.config import REPO_ROOT, Settings, load_settings
-from bethy.mcp.validation import validate_registry
+from bethy.mcp.validation import MAX_REGISTRY_BYTES, validate_registry
 
 logger = logging.getLogger(__name__)
 
@@ -71,25 +72,53 @@ def _parse_registry(text: str, origin: Path) -> dict:
     return registry
 
 
+def _load_registry_file(path: Path) -> dict:
+    """Parse and validate one registry file, or raise RegistryError."""
+    size = path.stat().st_size
+    if size > MAX_REGISTRY_BYTES:
+        raise RegistryError(
+            f"{path} is {size} bytes, exceeding the "
+            f"{MAX_REGISTRY_BYTES}-byte registry limit"
+        )
+    return _parse_registry(path.read_text(), path)
+
+
+def _recover_from_backup(path: Path) -> dict | None:
+    """Restore the last-known-good copy over a bad/missing registry.
+
+    Returns the recovered registry, or None when there is no usable
+    backup. Recovery is logged — falling back must never be silent.
+    """
+    backup = _backup_path(path)
+    if not backup.is_file():
+        return None
+    try:
+        registry = _load_registry_file(backup)
+    except (RegistryError, OSError):
+        return None
+    logger.warning(
+        "Registry %s was missing or corrupt; recovered from %s", path, backup
+    )
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    shutil.copyfile(backup, path)
+    os.chmod(path, 0o600)
+    return registry
+
+
 def read_registry(settings: Settings | None = None) -> dict:
     path = registry_path(settings)
     if not path.exists():
-        return {"servers": {}}
+        # A deleted registry with a surviving backup is an accident
+        # to recover from, not an empty catalog. (To reset on
+        # purpose, delete the .bak file as well.)
+        recovered = _recover_from_backup(path)
+        return recovered if recovered is not None else {"servers": {}}
     try:
-        return _parse_registry(path.read_text(), path)
-    except RegistryError as error:
-        backup = _backup_path(path)
-        if backup.is_file():
-            try:
-                registry = _parse_registry(backup.read_text(), backup)
-            except RegistryError:
-                registry = None
-            if registry is not None:
-                logger.warning(
-                    "Registry %s was corrupt; recovered from %s", path, backup
-                )
-                shutil.copyfile(backup, path)
-                return registry
+        return _load_registry_file(path)
+    except (RegistryError, OSError) as error:
+        recovered = _recover_from_backup(path)
+        if recovered is not None:
+            return recovered
         raise RegistryError(
             f"{error}. Fix the file, restore it from {_backup_path(path)}, "
             "or delete it and re-run `bethy-registry sync`."
@@ -106,15 +135,44 @@ def write_registry(registry: dict, settings: Settings | None = None) -> None:
     path = registry_path(settings)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_file():
-        # Keep the last good state as the recovery copy (see
-        # read_registry) before replacing it.
-        backup = _backup_path(path)
-        shutil.copyfile(path, backup)
-        os.chmod(backup, 0o600)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(registry, indent=2) + "\n")
-    os.chmod(temporary, 0o600)
-    temporary.replace(path)
+        # Keep the last *good* state as the recovery copy. Backing up
+        # a corrupt current file would destroy the last-known-good
+        # copy exactly when it is needed.
+        try:
+            _load_registry_file(path)
+        except (RegistryError, OSError):
+            logger.warning(
+                "Current registry %s is unreadable; keeping the "
+                "existing backup untouched",
+                path,
+            )
+        else:
+            backup = _backup_path(path)
+            shutil.copyfile(path, backup)
+            os.chmod(backup, 0o600)
+    # Unique temp file in the same directory: concurrent writers
+    # cannot clobber each other's staging file, and os.replace stays
+    # on one filesystem. fsync before rename so a crash cannot leave
+    # a torn registry behind.
+    handle, temporary_name = tempfile.mkstemp(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp"
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(handle, "w") as stream:
+            stream.write(json.dumps(registry, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    directory_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def register_builtin(python: Path, settings: Settings | None = None) -> None:
