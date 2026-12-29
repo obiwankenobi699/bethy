@@ -145,3 +145,50 @@ def test_bind_address_refuses_public_hosts(monkeypatch):
         _bind_address()
     monkeypatch.setenv("BETHY_UI_API_PORT", "8765")
     assert _bind_address() == ("127.0.0.1", 8765)
+
+
+def test_memory_endpoint_search_and_validation(client, settings):
+    from bethy.store import Store
+
+    store = Store(settings.data_dir)
+    store.remember("passport in the blue folder")
+    store.remember("gym renews in March")
+    body = client.get("/api/memory", params={"q": "blue"}).json()
+    assert body["ok"] is True
+    assert body["total"] == 2
+    assert [m["note"] for m in body["memories"]] == [
+        "passport in the blue folder"
+    ]
+    assert client.get("/api/memory").json()["count"] == 2
+    too_long = client.get("/api/memory", params={"q": "q" * 201})
+    assert too_long.status_code == 400
+    assert too_long.json()["error"]["code"] == "invalid_request"
+
+
+def test_memory_endpoint_missing_database(client, settings):
+    # The registry fixture writes only the registry; no database yet.
+    response = client.get("/api/memory")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["database_present"] is False
+    assert body["memories"] == []
+    assert not (settings.data_dir / "bethy.sqlite3").exists()
+
+
+def test_system_endpoint_shape_and_no_paths(client, settings):
+    response = client.get("/api/system")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["sites"]["configured"] is False
+    assert body["bridge"]["configured"] is False
+    assert body["whatsapp_cloud"]["configured"] is False
+    assert str(settings.data_dir) not in json.dumps(body)
+
+
+def test_new_endpoints_keep_host_guard_and_read_only(client):
+    for path in ("/api/memory", "/api/system"):
+        refused = client.get(path, headers={"host": "evil.example.com"})
+        assert refused.status_code == 403
+        assert client.post(path, json={}).status_code == 405
