@@ -1,0 +1,137 @@
+"""Health and validation reporting for the MCP registry.
+
+Reporting is a pure read and never launches a server: it checks the
+catalog's schema, whether each command exists and is executable, and
+the trust/enabled metadata. That is exactly what a UI or an owner
+needs to see *before* anything is started, and it is safe to run at
+any time — including when the registry is corrupt, which is reported
+as a status instead of raised as a traceback.
+"""
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+from bethy.config import Settings
+from bethy.mcp.registry import RegistryError, read_registry, registry_path
+from bethy.mcp.validation import MAX_REGISTRY_BYTES, validate_registry, validate_server_entry
+
+
+def default_trust(name: str, entry: dict) -> str:
+    """Trust for entries written before trust metadata existed."""
+    trust = entry.get("trust")
+    if isinstance(trust, str):
+        return trust
+    return "builtin" if name == "bethy" else "local"
+
+
+def _command_state(command: object) -> tuple[bool, bool]:
+    """(exists, executable) for a registry command, without running it."""
+    if not isinstance(command, str) or not command:
+        return False, False
+    if "/" in command:
+        path = Path(command).expanduser()
+        return path.exists(), path.is_file() and os.access(path, os.X_OK)
+    resolved = shutil.which(command)
+    return resolved is not None, resolved is not None
+
+
+def server_health(name: str, entry: dict) -> dict:
+    """Status of one catalog entry. Pure inspection, no launching."""
+    issues = validate_server_entry(name, entry)
+    command = entry.get("command") if isinstance(entry, dict) else None
+    exists, executable = _command_state(command)
+    enabled = entry.get("enabled", True) if isinstance(entry, dict) else True
+    trust = default_trust(name, entry) if isinstance(entry, dict) else "untrusted"
+    if issues:
+        status = "error"
+    elif not enabled:
+        status = "disabled"
+    elif not exists or not executable:
+        status = "degraded"
+    elif trust == "untrusted":
+        status = "degraded"
+    else:
+        status = "ok"
+    return {
+        "name": name,
+        "status": status,
+        "transport": entry.get("transport", "stdio") if isinstance(entry, dict) else None,
+        "command": command,
+        "command_exists": exists,
+        "command_executable": executable,
+        "enabled": bool(enabled),
+        "trust": trust,
+        "requires_env": entry.get("requires_env", []) if isinstance(entry, dict) else [],
+        "issues": issues,
+    }
+
+
+def registry_health(settings: Settings | None = None) -> dict:
+    """Overall catalog health for the CLI and the planned UI.
+
+    A corrupt registry with a usable backup reports the recovered
+    catalog (read_registry logs the recovery); an unrecoverable one
+    reports ``status: error`` with the actionable message.
+    """
+    path = registry_path(settings)
+    backup = path.with_name(path.name + ".bak")
+    report: dict = {
+        "registry_path": str(path),
+        "registry_present": path.is_file(),
+        "backup_present": backup.is_file(),
+        "servers": [],
+        "counts": {"total": 0, "ok": 0, "degraded": 0, "disabled": 0, "error": 0},
+    }
+    try:
+        registry = read_registry(settings)
+    except RegistryError as error:
+        report["status"] = "error"
+        report["error"] = str(error)
+        return report
+    servers = [
+        server_health(name, entry)
+        for name, entry in sorted(registry.get("servers", {}).items())
+    ]
+    report["servers"] = servers
+    for server in servers:
+        report["counts"]["total"] += 1
+        report["counts"][server["status"]] += 1
+    if report["counts"]["error"]:
+        report["status"] = "error"
+    elif report["counts"]["degraded"] or report["counts"]["disabled"]:
+        report["status"] = "degraded"
+    else:
+        report["status"] = "ok"
+    return report
+
+
+def validate_registry_file(settings: Settings | None = None) -> dict:
+    """Validate the live registry file exactly as it sits on disk.
+
+    Unlike read_registry this never recovers from the backup — it is
+    the diagnostic that tells the owner whether the live file itself
+    is sound.
+    """
+    path = registry_path(settings)
+    if not path.is_file():
+        return {"path": str(path), "present": False, "valid": True, "issues": []}
+    if path.stat().st_size > MAX_REGISTRY_BYTES:
+        return {
+            "path": str(path),
+            "present": True,
+            "valid": False,
+            "issues": [f"file exceeds the {MAX_REGISTRY_BYTES}-byte registry limit"],
+        }
+    try:
+        registry = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        return {
+            "path": str(path),
+            "present": True,
+            "valid": False,
+            "issues": [f"not valid JSON ({error})"],
+        }
+    issues = validate_registry(registry)
+    return {"path": str(path), "present": True, "valid": not issues, "issues": issues}

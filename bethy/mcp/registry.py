@@ -299,6 +299,14 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
     commands.add_parser("export")
+    health = commands.add_parser(
+        "health", help="report catalog health without launching servers"
+    )
+    health.add_argument("--json", action="store_true", dest="as_json")
+    validate = commands.add_parser(
+        "validate", help="validate the live registry file as it sits on disk"
+    )
+    validate.add_argument("--json", action="store_true", dest="as_json")
     sync = commands.add_parser("sync")
     sync.add_argument("root", nargs="?", default=None)
     add = commands.add_parser("add")
@@ -309,6 +317,45 @@ def main() -> None:
     remove.add_argument("name")
     args = parser.parse_args()
     settings = load_settings()
+    # health/validate are pure reads and report corruption as a
+    # status instead of raising; they never launch a server.
+    if args.command in ("health", "validate"):
+        from bethy.mcp.health import registry_health, validate_registry_file
+
+        if args.command == "validate":
+            result = validate_registry_file(settings)
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            elif result["valid"]:
+                state = "valid" if result["present"] else "absent (empty catalog)"
+                print(f"Registry {state}: {result['path']}")
+            else:
+                for issue in result["issues"]:
+                    print(f"invalid: {issue}", file=sys.stderr)
+            if not result["valid"]:
+                raise SystemExit(1)
+            return
+        report = registry_health(settings)
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"Registry health: {report['status']} ({report['registry_path']})")
+            if "error" in report:
+                print(f"error: {report['error']}", file=sys.stderr)
+            for server in report["servers"]:
+                line = (
+                    f"{server['name']}: {server['status']} "
+                    f"[{server['transport']}, trust={server['trust']}] "
+                    f"{server['command']}"
+                )
+                print(line)
+                for issue in server["issues"]:
+                    print(f"  issue: {issue}", file=sys.stderr)
+            if not report["servers"] and "error" not in report:
+                print("No MCP servers registered")
+        if report["status"] == "error":
+            raise SystemExit(1)
+        return
     try:
         if args.command == "sync":
             root = Path(args.root) if args.root else _default_integrations_root()
