@@ -24,6 +24,7 @@ with issues as corrupt (last-known-good fallback), and
 ``registry.write_registry`` refuses to write one.
 """
 
+import json
 import re
 
 #: Hard bounds. Generous for a personal catalog, small enough that a
@@ -280,3 +281,26 @@ def validate_registry(registry: object) -> list[str]:
                 seen[folded] = name
         issues.extend(validate_server_entry(name, servers[name]))
     return issues
+
+
+class DuplicateKeyError(ValueError):
+    """A JSON object repeated a key; the later value would silently win."""
+
+
+def _object_without_duplicates(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateKeyError(f"duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
+def loads_strict_json(text: str) -> object:
+    """Parse JSON, rejecting duplicate keys at every level.
+
+    Plain ``json.loads`` keeps only the last value of a repeated key,
+    so a registry (or an import file) could show one entry to a human
+    reviewer and load a different one. That ambiguity is corruption.
+    """
+    return json.loads(text, object_pairs_hook=_object_without_duplicates)

@@ -30,7 +30,12 @@ import tempfile
 from pathlib import Path
 
 from bethy.config import REPO_ROOT, Settings, load_settings
-from bethy.mcp.validation import MAX_REGISTRY_BYTES, TRUST_LEVELS, validate_registry
+from bethy.mcp.validation import (
+    MAX_REGISTRY_BYTES,
+    TRUST_LEVELS,
+    loads_strict_json,
+    validate_registry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +71,8 @@ def _backup_path(path: Path) -> Path:
 
 def _parse_registry(text: str, origin: Path) -> dict:
     try:
-        registry = json.loads(text)
-    except json.JSONDecodeError as error:
+        registry = loads_strict_json(text)
+    except ValueError as error:
         raise RegistryError(f"{origin} is not valid JSON ({error})") from error
     if not isinstance(registry, dict) or not isinstance(
         registry.get("servers", {}), dict
@@ -93,7 +98,13 @@ def _load_registry_file(path: Path) -> dict:
             f"{path} is {size} bytes, exceeding the "
             f"{MAX_REGISTRY_BYTES}-byte registry limit"
         )
-    return _parse_registry(path.read_text(), path)
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        # Not valid UTF-8 is corruption like any other: it must take
+        # the last-known-good path, not escape as a traceback.
+        raise RegistryError(f"{path} is not valid UTF-8 ({error})") from error
+    return _parse_registry(text, path)
 
 
 def _recover_from_backup(path: Path) -> dict | None:

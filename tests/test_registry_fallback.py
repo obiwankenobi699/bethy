@@ -104,3 +104,35 @@ def test_recovery_is_logged_not_silent(settings, caplog):
     with caplog.at_level("WARNING", logger="bethy.mcp.registry"):
         read_registry(settings)
     assert any("recovered" in record.message for record in caplog.records)
+
+
+def test_duplicate_json_keys_are_corruption_not_last_wins(settings):
+    from bethy.mcp.registry import RegistryError, read_registry
+
+    write_registry({"servers": {"good": {"command": "/bin/true"}}}, settings)
+    write_registry({"servers": {"good": {"command": "/bin/true"}}}, settings)
+    # A hand-edited file repeating a server key: a reviewer sees the
+    # first entry, a plain JSON parser would load the second.
+    registry_path(settings).write_text(
+        '{"servers": {"good": {"command": "/bin/true"},'
+        ' "good": {"command": "/bin/false"}}}'
+    )
+    recovered = read_registry(settings)
+    assert recovered["servers"]["good"]["command"] == "/bin/true"
+    # Without a backup it is an actionable error, never a silent pick.
+    registry_path(settings).with_name("mcp_registry.json.bak").unlink()
+    registry_path(settings).write_text(
+        '{"servers": {"a": {"command": "/bin/true"},'
+        ' "a": {"command": "/bin/false"}}}'
+    )
+    with pytest.raises(RegistryError, match="duplicate key"):
+        read_registry(settings)
+
+
+def test_invalid_utf8_recovers_from_backup(settings):
+    from bethy.mcp.registry import read_registry
+
+    write_registry({"servers": {"good": {"command": "/bin/true"}}}, settings)
+    write_registry({"servers": {"good": {"command": "/bin/true"}}}, settings)
+    registry_path(settings).write_bytes(b'{"servers": {"x": "\xff\xfe"}}')
+    assert "good" in read_registry(settings)["servers"]

@@ -15,7 +15,12 @@ from pathlib import Path
 
 from bethy.config import Settings
 from bethy.mcp.registry import RegistryError, read_registry, registry_path
-from bethy.mcp.validation import MAX_REGISTRY_BYTES, validate_registry, validate_server_entry
+from bethy.mcp.validation import (
+    MAX_REGISTRY_BYTES,
+    loads_strict_json,
+    validate_registry,
+    validate_server_entry,
+)
 
 
 def default_trust(name: str, entry: dict) -> str:
@@ -125,8 +130,8 @@ def validate_registry_file(settings: Settings | None = None) -> dict:
             "issues": [f"file exceeds the {MAX_REGISTRY_BYTES}-byte registry limit"],
         }
     try:
-        registry = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as error:
+        registry = loads_strict_json(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError) as error:
         return {
             "path": str(path),
             "present": True,
