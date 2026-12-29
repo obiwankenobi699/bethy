@@ -30,7 +30,7 @@ import tempfile
 from pathlib import Path
 
 from bethy.config import REPO_ROOT, Settings, load_settings
-from bethy.mcp.validation import MAX_REGISTRY_BYTES, validate_registry
+from bethy.mcp.validation import MAX_REGISTRY_BYTES, TRUST_LEVELS, validate_registry
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +312,30 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     list_command = commands.add_parser("list")
     list_command.add_argument("--json", action="store_true", dest="as_json")
+    list_command.add_argument(
+        "--search", help="substring match on name, description, or tool"
+    )
+    state = list_command.add_mutually_exclusive_group()
+    state.add_argument("--enabled", action="store_true", default=None)
+    state.add_argument("--disabled", action="store_false", dest="enabled")
+    list_command.add_argument("--trust", choices=sorted(TRUST_LEVELS))
+    list_command.add_argument("--tool", help="only servers offering this tool")
+    list_command.add_argument(
+        "--requires-env", help="only servers declaring this variable name"
+    )
+    list_command.add_argument(
+        "--details",
+        action="store_true",
+        help="show per-server summaries (launch arguments withheld)",
+    )
+    show = commands.add_parser("show", help="show one server's summary")
+    show.add_argument("name")
+    show.add_argument("--json", action="store_true", dest="as_json")
+    show.add_argument(
+        "--full",
+        action="store_true",
+        help="include launch arguments (local paths) in the output",
+    )
     commands.add_parser("export")
     health = commands.add_parser(
         "health", help="report catalog health without launching servers"
@@ -387,16 +411,91 @@ def main() -> None:
         # otherwise write the registry.
         registry = read_registry(settings)
         servers = registry.setdefault("servers", {})
-        if args.command == "list":
+        if args.command in ("list", "show"):
+            # Lazy import: query reads health, which reads this module.
+            from bethy.mcp.query import get_server, search_servers
+
+            if args.command == "show":
+                summary = get_server(registry, args.name)
+                if summary is None:
+                    if args.as_json:
+                        print(
+                            json.dumps(
+                                {
+                                    "error": f"server '{args.name}' is not registered",
+                                    "code": "not_found",
+                                }
+                            ),
+                            file=sys.stderr,
+                        )
+                        raise SystemExit(1)
+                    parser.error(f"server '{args.name}' is not registered")
+                if args.full:
+                    summary = {**summary, "args": servers[args.name].get("args", [])}
+                if args.as_json:
+                    print(json.dumps(summary, indent=2))
+                else:
+                    state = "enabled" if summary["enabled"] else "disabled"
+                    print(
+                        f"{summary['name']}: {state} "
+                        f"[{summary['transport']}, trust={summary['trust']}] "
+                        f"{summary['command']}"
+                    )
+                    if summary["description"]:
+                        print(f"  {summary['description']}")
+                    if summary["tools"]:
+                        print(f"  tools: {', '.join(summary['tools'])}")
+                    if summary["requires_env"]:
+                        print(
+                            "  requires_env: "
+                            + ", ".join(summary["requires_env"])
+                            + " (names only; values stay in the environment)"
+                        )
+                    if args.full:
+                        print(f"  args: {json.dumps(summary['args'])}")
+                return
+            results = search_servers(
+                registry,
+                query=args.search,
+                enabled=args.enabled,
+                trust=args.trust,
+                tool=args.tool,
+                requires_env=args.requires_env,
+            )
             if args.as_json:
-                print(
-                    json.dumps(
-                        {"servers": sorted(servers), "count": len(servers)},
-                        indent=2,
+                payload = (
+                    {"servers": results, "count": len(results)}
+                    if args.details
+                    else {
+                        "servers": [result["name"] for result in results],
+                        "count": len(results),
+                    }
+                )
+                print(json.dumps(payload, indent=2))
+            elif args.details:
+                for result in results:
+                    state = "enabled" if result["enabled"] else "disabled"
+                    print(
+                        f"{result['name']}: {state} "
+                        f"[trust={result['trust']}] {result['command']}"
+                    )
+                if not results:
+                    print("No MCP servers match")
+            else:
+                filtered = any(
+                    value is not None
+                    for value in (
+                        args.search,
+                        args.enabled,
+                        args.trust,
+                        args.tool,
+                        args.requires_env,
                     )
                 )
-            else:
-                print("\n".join(sorted(servers)) or "No MCP servers registered")
+                print(
+                    "\n".join(result["name"] for result in results)
+                    or ("No MCP servers match" if filtered else "No MCP servers registered")
+                )
         elif args.command == "export":
             print(json.dumps(export_registry(registry), indent=2))
         elif args.command == "add":
