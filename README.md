@@ -7,7 +7,7 @@ BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit loc
 | Path | Purpose |
 | --- | --- |
 | `bethy/` | Python package: transports, dispatch, store, credentials, attendance, and MCP server/registry |
-| `apps/web/` | Local-first Next.js dashboard (status/health + MCP registry views), loopback-only |
+| `apps/web/` | Local-first Next.js dashboard (status/health, MCP registry, memory recall), loopback-only |
 | `router/` | Rust command router and policy gate (crate `bethy-router`) |
 | `services/site_mcp/` | Pomerado source for generating website MCP integrations |
 | `services/whatsapp_bridge/` | WhatsApp bridge source for a personal linked account |
@@ -121,7 +121,7 @@ Setup registers BETHY's own stdio MCP server and the source-built Pomerado minte
 
 ## Local UI
 
-BETHY's interface is WhatsApp; alongside it there is now a **local-first Next.js dashboard** in `apps/web/` for Linux and macOS — not a native desktop app — because the core already runs as local Python/MCP services and a UI only needs a thin localhost API in front of them. It shows registry status/health and MCP registry list/detail views with explicit loading, empty, degraded, and error states (API down, registry recovered from backup, corrupt catalog). It is read-only: mutations stay on the `bethy-registry` CLI.
+BETHY's interface is WhatsApp; alongside it there is now a **local-first Next.js dashboard** in `apps/web/` for Linux and macOS — not a native desktop app — because the core already runs as local Python/MCP services and a UI only needs a thin localhost API in front of them. It shows registry status/health, MCP registry list/detail views, a system configuration panel (attendance sites, router, bridge, Cloud API, storage — booleans and site names only), and a read-only memory recall page, with explicit loading, empty, degraded, validation, and error states (API down, registry recovered from backup, corrupt catalog, unreadable database). It is read-only: registry mutations stay on the `bethy-registry` CLI and memory remember/forget stay on WhatsApp.
 
 Run both loopback-only processes, then open <http://127.0.0.1:3100>:
 
@@ -130,7 +130,7 @@ Run both loopback-only processes, then open <http://127.0.0.1:3100>:
 cd apps/web && npm install && npm run dev   # dashboard on 127.0.0.1:3100
 ```
 
-Both bind `127.0.0.1` only and reject non-loopback `Host` headers; the API refuses a non-loopback `BETHY_UI_API_HOST`, and the dashboard refuses a non-loopback `BETHY_API_URL`. No secret values reach the browser: launch arguments are withheld, `requires_env` is names-only, and filesystem paths are scrubbed. The WhatsApp message path does not depend on the UI. Details: `apps/web/README.md`; rationale and slices: `docs/ENHANCEMENT_PLAN.md`.
+Both bind `127.0.0.1` only and reject non-loopback `Host` headers; the API refuses a non-loopback `BETHY_UI_API_HOST`, and the dashboard refuses a non-loopback `BETHY_API_URL`. No secret values reach the browser: launch arguments are withheld, `requires_env` is names-only, filesystem paths are scrubbed, and memory recall opens the SQLite file read-only without creating it. The WhatsApp message path does not depend on the UI. Details: `apps/web/README.md`; rationale and slices: `docs/ENHANCEMENT_PLAN.md`.
 
 ## Fallbacks and recovery
 

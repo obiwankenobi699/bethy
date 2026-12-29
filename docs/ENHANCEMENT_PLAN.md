@@ -35,7 +35,7 @@ Rules for the UI, from day one:
 
 UI slices: scaffold under `apps/web/` with a local API surface for registry
 list/health and dashboard panels with the fallback states above landed in
-hour 4 (below); memory recall and attendance/site status are next.
+hour 4 (below); memory recall and system status landed in hour 5.
 
 ## MCP registry hardening (hours 1–3)
 
@@ -130,6 +130,23 @@ The web server validates `BETHY_API_URL` as loopback-only, re-builds
 every payload field by field (unknown/secret-shaped fields dropped),
 and exposes loopback-guarded read-only JSON routes (`/api/status`,
 `/api/registry`, `/api/registry/[name]`) with allowlisted filters.
-Mutations stay on the CLI. Next slices: memory recall panel,
-attendance/site status, router/bridge health, then guarded mutations
-through the same validated paths as the CLI.
+Mutations stay on the CLI.
+
+## Memory and system views (hour 5)
+
+`bethy/ui_status.py` adds two read-only payload builders behind
+`GET /api/memory` and `GET /api/system` on `bethy-ui-api`: bounded
+memory recall (same every-term semantics as WhatsApp `recall`, SQLite
+opened `mode=ro` only when the database already exists, notes
+truncated for display, overlong queries rejected) and system
+configuration status (attendance site names, router policy/binary
+presence, bridge and Cloud API configured-or-not, storage presence —
+booleans and names only, no URLs, paths, numbers, or secret values;
+"configured" never claims a service is running). The dashboard gains
+a `/memory` search page with empty/no-match/validation/error states,
+a system panel on the status page that degrades independently of the
+registry panel, loopback-guarded `/api/memory` and `/api/system`
+routes, and accessibility/responsive polish (skip link, focus rings,
+scrollable captioned registry table, stacking detail lists). Next
+slice: guarded mutations through the same validated paths as the CLI,
+plus final integration/docs.
