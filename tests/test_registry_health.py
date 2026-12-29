@@ -151,3 +151,40 @@ def test_cli_list_json_and_structured_error(monkeypatch, settings, capsys):
         _run_cli(monkeypatch, settings, ["list", "--json"])
     assert caught.value.code == 1
     assert "error" in json.loads(capsys.readouterr().err)
+
+
+def test_health_reports_recovery_and_backup_validity(settings):
+    write_registry({"servers": {"a": {"command": "/bin/true"}}}, settings)
+    write_registry({"servers": {"a": {"command": "/bin/true"}}}, settings)
+    registry_path(settings).write_text("{corrupt")
+    report = registry_health(settings)
+    assert report["recovered_from_backup"] is True
+    assert report["live_file_valid"] is False
+    assert report["backup_valid"] is True
+    assert report["registry_present"] is True  # restored by recovery
+    assert report["servers"][0]["name"] == "a"
+
+
+def test_health_reports_missing_env_names_only(settings, monkeypatch):
+    monkeypatch.delenv("BETHY_TEST_MISSING_KEY", raising=False)
+    write_registry(
+        {
+            "servers": {
+                "needy": {
+                    "command": "/bin/true",
+                    "requires_env": ["BETHY_TEST_MISSING_KEY"],
+                }
+            }
+        },
+        settings,
+    )
+    report = registry_health(settings)
+    server = report["servers"][0]
+    assert server["missing_env"] == ["BETHY_TEST_MISSING_KEY"]
+    assert server["status"] == "degraded"
+    assert report["status"] == "degraded"
+    monkeypatch.setenv("BETHY_TEST_MISSING_KEY", "present-but-never-reported")
+    report = registry_health(settings)
+    assert report["servers"][0]["missing_env"] == []
+    assert report["servers"][0]["status"] == "ok"
+    assert "present-but-never-reported" not in json.dumps(report)
