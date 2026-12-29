@@ -37,7 +37,7 @@ Planned UI slices (hour 2+): scaffold under `ui/`, a local API surface for
 registry list/health and memory recall, dashboard panels with the fallback
 states above, then attendance/site status.
 
-## MCP registry hardening (hours 1 and 3)
+## MCP registry hardening (hours 1–3)
 
 The registry (`data/mcp_registry.json`) is a launch catalog: entries name
 executables BETHY or an MCP client will run. It is therefore treated as
@@ -58,8 +58,20 @@ security-sensitive configuration, not a cache:
 4. **Safe defaults + structured errors**: new entries carry explicit
    `enabled`/`trust` metadata; the CLI gains `--json` output and
    machine-readable errors while keeping the human output stable.
-5. **Atomic, private writes** (already present, kept): temp file + fsync +
-   `0600` + rename, data directory `0700`.
+5. **Atomic, private writes**: temp file + fsync + `0600` + rename for
+   the registry, its `.bak`, recovery restores, and export files;
+   symlinks at write targets are replaced/refused, never followed.
+   Mutations serialize on a `flock` so concurrent writers cannot lose
+   updates.
+6. **Duplicate/conflict handling**: duplicate JSON keys, case-only
+   duplicate names, duplicate `requires_env`/`tools`, shell-shaped or
+   relative commands, and `builtin`-trust impersonation are rejected.
+7. **Import/export safety**: export validates first; import is
+   all-or-nothing, cannot import the built-in, resolves conflicts by
+   explicit mode, and lands new entries disabled/untrusted.
+8. **Health metadata**: live-file validity, backup validity,
+   recovered-from-backup, and missing declared env names (never values)
+   are reported for the UI.
 
 Trust levels: `builtin` (BETHY's own server), `local` (owner-added or
 sync-discovered on this machine), `untrusted` (recorded but not launchable

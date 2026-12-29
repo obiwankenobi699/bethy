@@ -34,7 +34,7 @@ Run the services through the console scripts (names are stable; targets live in 
 - `.venv/bin/bethy` — Cloud API webhook server.
 - `.venv/bin/bethy-bridge` — personal bridge reader.
 - `.venv/bin/bethy-credentials set <site>` — store a site login locally.
-- `.venv/bin/bethy-registry list|show|export|sync|add|remove|health|doctor|validate|enable|disable|trust` — inspect or update the MCP catalog (list/show/export/health/doctor/validate are pure reads; `--json` on list/show/health/doctor/validate/enable/disable/trust).
+- `.venv/bin/bethy-registry list|show|export|import|sync|add|remove|health|doctor|validate|enable|disable|trust` — inspect or update the MCP catalog (list/show/export/health/doctor/validate are pure reads; `--json` on list/show/health/doctor/validate/enable/disable/trust/import).
 
 Python 3.11+ is required. The personal account transport also needs the Go bridge, built by setup into `data/bridge-runtime/`.
 
