@@ -29,6 +29,7 @@ import sys
 from pathlib import Path
 
 from bethy.config import REPO_ROOT, Settings, load_settings
+from bethy.mcp.validation import validate_registry
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,14 @@ def _parse_registry(text: str, origin: Path) -> dict:
     ):
         raise RegistryError(f"{origin} does not have the expected registry shape")
     registry.setdefault("servers", {})
+    issues = validate_registry(registry)
+    if issues:
+        # A schema-invalid catalog is corruption, not configuration:
+        # read_registry falls back to the last-known-good copy.
+        shown = "; ".join(issues[:5])
+        if len(issues) > 5:
+            shown += f"; and {len(issues) - 5} more"
+        raise RegistryError(f"{origin} failed validation: {shown}")
     return registry
 
 
@@ -88,6 +97,12 @@ def read_registry(settings: Settings | None = None) -> dict:
 
 
 def write_registry(registry: dict, settings: Settings | None = None) -> None:
+    issues = validate_registry(registry)
+    if issues:
+        shown = "; ".join(issues[:5])
+        if len(issues) > 5:
+            shown += f"; and {len(issues) - 5} more"
+        raise RegistryError(f"refusing to write an invalid registry: {shown}")
     path = registry_path(settings)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_file():
