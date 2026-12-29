@@ -24,8 +24,17 @@ export class ConfigError extends Error {
 export function isLoopbackHostname(hostname: string): boolean {
   const host = hostname.toLowerCase();
   if (LOOPBACK_HOSTNAMES.has(host)) return true;
-  // The whole 127.0.0.0/8 block is loopback.
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  // The whole 127.0.0.0/8 block is loopback, but only as a real
+  // dotted-quad: "127.999.1.1" is not an address, it is a hostname
+  // someone could register, and leading-zero octets are ambiguous
+  // (some resolvers read them as octal). Both are refused so this
+  // check matches the Python API's ipaddress-based guard.
+  const parts = host.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") return false;
+  return parts.every(
+    (part) =>
+      /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255,
+  );
 }
 
 /**

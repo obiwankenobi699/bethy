@@ -16,5 +16,8 @@ describe("hostIsLoopback", () => {
     expect(hostIsLoopback(null)).toBe(false);
     expect(hostIsLoopback("")).toBe(false);
     expect(hostIsLoopback("[::1")).toBe(false);
+    expect(hostIsLoopback("127.999.1.1:3100")).toBe(false);
+    expect(hostIsLoopback("evil@localhost:3100")).toBe(false);
+    expect(hostIsLoopback("localhost@evil.example.com")).toBe(false);
   });
 });

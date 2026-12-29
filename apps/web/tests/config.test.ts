@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ConfigError, parseApiUrl } from "@/lib/config";
+import { ConfigError, isLoopbackHostname, parseApiUrl } from "@/lib/config";
 
 describe("parseApiUrl", () => {
   it("defaults to the loopback API", () => {
@@ -27,5 +27,23 @@ describe("parseApiUrl", () => {
     expect(() => parseApiUrl("http://127.0.0.1:8765/?x=1")).toThrow(ConfigError);
     expect(() => parseApiUrl("https://127.0.0.1:8765")).toThrow(/http/);
     expect(() => parseApiUrl("not a url")).toThrow(ConfigError);
+  });
+});
+
+describe("isLoopbackHostname", () => {
+  it("accepts the 127.0.0.0/8 block as real dotted-quads", () => {
+    expect(isLoopbackHostname("127.0.0.1")).toBe(true);
+    expect(isLoopbackHostname("127.255.0.9")).toBe(true);
+    expect(isLoopbackHostname("localhost")).toBe(true);
+    expect(isLoopbackHostname("::1")).toBe(true);
+  });
+
+  it("rejects lookalike hostnames and ambiguous octets", () => {
+    expect(isLoopbackHostname("127.999.1.1")).toBe(false);
+    expect(isLoopbackHostname("127.0.0.256")).toBe(false);
+    expect(isLoopbackHostname("127.00.0.1")).toBe(false);
+    expect(isLoopbackHostname("127.0.0.1.evil.example.com")).toBe(false);
+    expect(isLoopbackHostname("localhost.evil.example.com")).toBe(false);
+    expect(isLoopbackHostname("128.0.0.1")).toBe(false);
   });
 });
