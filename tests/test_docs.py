@@ -42,6 +42,10 @@ def test_architecture_doc_names_the_real_modules():
         "bethy-router",
         "memory.*",
         "attendance.read",
+        "apps/web/",
+        "bethy/ui_api.py",
+        "bethy/ui_status.py",
+        "bethy-ui-api",
     ):
         assert name in architecture, name
 
@@ -67,3 +71,11 @@ def test_agents_guide_matches_reality():
     assert "bethy-ui-api" in agents
     assert "loopback" in agents.lower()
     assert (ROOT / "apps" / "web" / "package.json").is_file()
+
+
+def test_architecture_doc_describes_dashboard_as_present_not_planned():
+    architecture = (ROOT / "docs" / "ARCHITECTURE.md").read_text()
+    assert "## Local dashboard" in architecture
+    assert "planned" not in architecture.lower()
+    # The read-only decision is recorded where a reader will find it.
+    assert "Mutations stay off the dashboard" in architecture

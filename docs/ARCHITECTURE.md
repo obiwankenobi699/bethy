@@ -8,8 +8,9 @@ the system behaves, this file wins — and the other file has a bug.
 BETHY (**B**ot for **E**veryday **T**asks, **H**elping **Y**ou) is an
 owner-only WhatsApp assistant for two things: attendance lookup on
 configured web portals, and explicit local memory (notes the owner
-tells it to remember). There is no LLM and no planner; a local-first Next.js UI is planned
-(`docs/ENHANCEMENT_PLAN.md`) but not present yet.
+tells it to remember). There is no LLM and no planner. A local-first
+Next.js dashboard (`apps/web/`, see "Local dashboard" below) observes
+the system on loopback; it is never in the message path.
 Commands are routed deterministically.
 
 ## Message flow
@@ -240,7 +241,7 @@ declared env names (`bethy/mcp/query.py`), and summaries withhold
 launch arguments. `enable`/`disable`/`trust` are idempotent,
 validated writes; the built-in entry's `builtin` trust is fixed and
 unclaimable by others. `bethy/mcp/api.py` is the structured
-(`ok` / `error.code`) facade the planned UI service will call — it
+(`ok` / `error.code`) facade the dashboard API calls — it
 never raises for expected registry problems and never returns launch
 arguments or secret values; `export` preserves all entry fields and makes defaults
 (transport, enabled, trust) explicit. `sync` reconciles entries
@@ -274,8 +275,6 @@ validation issues), whether the live file is valid, whether the
 backup is valid, and whether this read recovered from the backup,
 plus an overall ok/degraded/error — without launching anything;
 `doctor` adds actionable fix hints naming the exact command to run.
-This is the surface the planned local Next.js UI will read (see
-`docs/ENHANCEMENT_PLAN.md`).
 
 `export` validates before emitting and can write the document to a
 file atomically (`--output`, mode 0600, no overwrite without
@@ -285,6 +284,54 @@ all-or-nothing under the lock, the built-in entry cannot be
 imported, conflicts (including case-only name differences) follow
 `--on-conflict fail|skip|replace`, and new entries land disabled at
 the caller's trust level regardless of claims in the file.
+
+## Local dashboard
+
+`apps/web/` is a local-first Next.js + TypeScript dashboard for Linux
+and macOS (status/health, system configuration, MCP registry
+list/detail, memory recall). It is an observer, never a participant:
+the WhatsApp message path does not depend on it, and stopping both
+dashboard processes changes nothing about command handling.
+
+Two loopback-only processes, each defending the boundary again:
+
+- **`bethy/ui_api.py`** (console script `bethy-ui-api`,
+  `127.0.0.1:8765`) is the only bridge to Python state. It refuses
+  non-loopback binds (`BETHY_UI_API_HOST`) and non-loopback `Host`
+  headers (DNS-rebinding guard), serves only `GET` routes
+  (`/api/health`, `/api/registry[/<name>]`, `/api/memory`,
+  `/api/system`), bounds filter/query lengths, and scrubs
+  filesystem-path fields from payloads. Registry data comes from
+  `bethy/mcp/api.py` (launch arguments withheld, `requires_env`
+  names only); memory/system payloads come from
+  `bethy/ui_status.py` (SQLite opened `mode=ro` only when the
+  database already exists, so viewing creates nothing; system status
+  is booleans and site names only — "configured" never claims a
+  service is running). Registry corruption, a missing/unreadable
+  database, and an unparsable sites file are structured dashboard
+  states (`ok`/`error.code`), not 500s; caller mistakes (overlong
+  query/filter, unknown server, wrong method) are 400/404/405 with
+  the same shape.
+- **The web app** (`127.0.0.1:3100`) validates `BETHY_API_URL` as a
+  loopback `http://` origin with no credentials/path/query, fetches
+  with a short timeout and no caching, and re-builds every payload
+  field by field (`apps/web/lib/server/bethy-api.ts`) so unknown or
+  secret-shaped backend fields are dropped, not rendered. Its own
+  JSON routes (`/api/status`, `/api/registry[/<name>]`, `/api/memory`,
+  `/api/system`) repeat the loopback-`Host` guard and forward only
+  allowlisted, bounded filters. Every panel has explicit loading,
+  empty, no-match, validation, degraded, and API-unavailable states.
+
+**Mutations stay off the dashboard — a deliberate decision, not a
+missing feature.** Registry enable/disable/trust/import and memory
+remember/forget remain on the `bethy-registry` CLI and WhatsApp
+respectively, where the owner is already present and the validated
+paths (schema check, flock, atomic write, policy gate) apply. A
+browser-reachable mutation surface would need its own auth/CSRF
+story for no functional gain on a single-owner local tool; if that
+ever changes, mutations must go through the same validated paths,
+never direct file edits. No secret values reach the browser at any
+point: credentials are entered only through `bethy-credentials`.
 
 ## Setup and service updates
 
@@ -332,10 +379,16 @@ subprocess), routing/dispatch behaviour, policy truth (every rule in
 lifecycle, the store package and SQL recall, credential failure
 modes, attendance failure modes (Playwright fully faked — no real
 browser and no real portal), the shared pipeline, the registry, the
-setup/updater safety properties, and the rename/shim guarantees
-(`tests/test_renames.py`) plus docs consistency
-(`tests/test_docs.py`). The Rust router has its own unit tests in
-`router/src/` (run with `cargo test` in `router/`).
+setup/updater safety properties, the rename/shim guarantees
+(`tests/test_renames.py`), docs consistency (`tests/test_docs.py`),
+and the dashboard seams (`tests/test_ui_api.py`,
+`tests/test_ui_status.py`, `tests/test_dashboard_integration.py`:
+registry lifecycle and recovery visible through the API, payloads
+free of paths/arguments/secret values). The web app has its own
+suite in `apps/web/tests/` (vitest: config/loopback guard, payload
+sanitising, route handlers, states/panels) plus `npm run typecheck`,
+`npm run lint`, and `npm run build`. The Rust router has its own
+unit tests in `router/src/` (run with `cargo test` in `router/`).
 
 ## Compatibility shims
 
@@ -357,7 +410,8 @@ One shim limitation: monkeypatching a name on a shim module (e.g.
 
 Console script **names** never changed (`bethy`, `bethy-bridge`,
 `bethy-credentials`, `bethy-registry`); only their target modules
-moved. MCP tool names never changed.
+moved. `bethy-ui-api` was added later for the dashboard. MCP tool
+names never changed.
 
 ## History
 
@@ -386,6 +440,9 @@ architecture. This file supersedes it.
 - **No approval flow.** As described above, `ASK` decisions return
   the "requires approval" reply and nothing executes; there is no
   interactive approve/deny exchange yet.
+- **Dashboard is read-only by decision** (see "Local dashboard"):
+  mutations stay on the CLI/WhatsApp; there is no browser auth story
+  because there is nothing to authenticate.
 - **No CAPTCHA / OTP / SSO support** in the attendance login, and
   no autonomous planning: the router is a deterministic grammar,
   and BETHY does not invoke arbitrary MCP catalog tools on its own.
