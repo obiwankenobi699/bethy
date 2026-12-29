@@ -18,6 +18,8 @@
 import { API_TIMEOUT_MS, ConfigError, apiBaseUrl } from "@/lib/config";
 import type {
   ApiResult,
+  MemoryNote,
+  MemoryOverview,
   RegistryFilters,
   RegistryHealth,
   RegistryOverview,
@@ -25,6 +27,7 @@ import type {
   ServerHealth,
   ServerStatus,
   ServerSummary,
+  SystemStatus,
   TrustLevel,
 } from "@/lib/types";
 
@@ -251,4 +254,109 @@ export async function getServerDetail(
     };
   }
   return { state: "ready", data: summary };
+}
+
+
+export function normalizeMemory(raw: unknown): MemoryOverview | null {
+  if (!isRecord(raw)) return null;
+  const memories: MemoryNote[] = Array.isArray(raw.memories)
+    ? raw.memories.flatMap((item) =>
+        isRecord(item) &&
+        typeof item.id === "number" &&
+        typeof item.note === "string"
+          ? [
+              {
+                id: Math.floor(item.id),
+                note: item.note,
+                truncated: asBool(item.truncated),
+              },
+            ]
+          : [],
+      )
+    : [];
+  const error =
+    isRecord(raw.error) && typeof raw.error.message === "string"
+      ? {
+          code: asString(raw.error.code) ?? "memory_unavailable",
+          message: raw.error.message,
+        }
+      : null;
+  return {
+    ok: asBool(raw.ok),
+    query: asString(raw.query) ?? "",
+    databasePresent: asBool(raw.database_present),
+    total: asCount(raw.total),
+    count: memories.length,
+    memories,
+    error,
+  };
+}
+
+export async function getMemoryOverview(
+  query = "",
+): Promise<ApiResult<MemoryOverview>> {
+  const suffix = query ? `?q=${encodeURIComponent(query)}` : "";
+  const result = await fetchJson(`/api/memory${suffix}`);
+  if (result.state !== "ready") return result;
+  const memory = normalizeMemory(result.data);
+  if (!memory) {
+    return {
+      state: "unavailable",
+      reason: "Local API returned an unexpected memory payload.",
+    };
+  }
+  return { state: "ready", data: memory };
+}
+
+export function normalizeSystem(raw: unknown): SystemStatus | null {
+  if (!isRecord(raw)) return null;
+  const sites = isRecord(raw.sites) ? raw.sites : {};
+  const router = isRecord(raw.router) ? raw.router : {};
+  const bridge = isRecord(raw.bridge) ? raw.bridge : {};
+  const whatsappCloud = isRecord(raw.whatsapp_cloud) ? raw.whatsapp_cloud : {};
+  const storage = isRecord(raw.storage) ? raw.storage : {};
+  // Rebuilt field by field like every other payload: a future backend
+  // field (path, URL, number) cannot leak through by being added.
+  return {
+    ok: asBool(raw.ok),
+    sites: {
+      configured: asBool(sites.configured),
+      valid: asBool(sites.valid, true),
+      count: asCount(sites.count),
+      names: asStringList(sites.names),
+      error: asString(sites.error),
+    },
+    router: {
+      policyPresent: asBool(router.policy_present),
+      binaryPresent: asBool(router.binary_present),
+      binaryExecutable: asBool(router.binary_executable),
+    },
+    bridge: {
+      ownerConfigured: asBool(bridge.owner_configured),
+      databasePresent: asBool(bridge.database_present),
+      urlLoopback: asBool(bridge.url_loopback),
+      configured: asBool(bridge.configured),
+    },
+    whatsappCloud: {
+      ownerConfigured: asBool(whatsappCloud.owner_configured),
+      configured: asBool(whatsappCloud.configured),
+    },
+    storage: {
+      dataDirPresent: asBool(storage.data_dir_present),
+      databasePresent: asBool(storage.database_present),
+    },
+  };
+}
+
+export async function getSystemStatus(): Promise<ApiResult<SystemStatus>> {
+  const result = await fetchJson("/api/system");
+  if (result.state !== "ready") return result;
+  const system = normalizeSystem(result.data);
+  if (!system) {
+    return {
+      state: "unavailable",
+      reason: "Local API returned an unexpected system payload.",
+    };
+  }
+  return { state: "ready", data: system };
 }
