@@ -37,7 +37,7 @@ Planned UI slices (hour 2+): scaffold under `ui/`, a local API surface for
 registry list/health and memory recall, dashboard panels with the fallback
 states above, then attendance/site status.
 
-## MCP registry hardening (hour 1)
+## MCP registry hardening (hours 1 and 3)
 
 The registry (`data/mcp_registry.json`) is a launch catalog: entries name
 executables BETHY or an MCP client will run. It is therefore treated as
@@ -94,3 +94,13 @@ registry itself still never launches servers.
 Work lands in hourly slices of focused commits on the enhancement branch,
 each slice ending with a full-suite run and a progress-log update. Nothing
 merges to `main` without the owner's review.
+
+## Registry CLI/API surface (hour 3)
+
+On top of the hour-1 hardening: search/filter queries and per-server
+summaries (`bethy/mcp/query.py`, launch arguments withheld), `show`,
+`enable`/`disable`/`trust` commands with builtin-trust guards, a
+`doctor` command (health plus fix hints), stable error `code`s in
+`--json` output, and `bethy/mcp/api.py` — the structured facade the
+Next.js UI's localhost service will call. Next slice is that service
+plus the UI scaffold; the registry contract it needs now exists.

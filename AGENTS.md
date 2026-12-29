@@ -15,7 +15,7 @@ BETHY's Python package is in `bethy/`:
 - `store/` — SQLite persistence package (`database.py`, `credentials_store.py`, `message_log.py`, `memories.py`) behind the `Store` facade.
 - `credentials.py` — Fernet-encrypted site logins; failures are typed `CredentialError`s with secret-free messages.
 - `attendance.py` — Playwright login + attendance read; failures are typed `AttendanceError`s.
-- `mcp/server.py` — stdio MCP tools (`list_sites`, `check_attendance`, `recall_memory`); `mcp/registry.py` — the local MCP server catalog; `mcp/validation.py` — its schema (strict names, stdio-only, no plaintext secrets); `mcp/health.py` — pure-read health/validate reporting.
+- `mcp/server.py` — stdio MCP tools (`list_sites`, `check_attendance`, `recall_memory`); `mcp/registry.py` — the local MCP server catalog; `mcp/validation.py` — its schema (strict names, stdio-only, no plaintext secrets); `mcp/health.py` — pure-read health/validate/doctor reporting; `mcp/query.py` — search/filter summaries (launch args withheld); `mcp/api.py` — structured UI-facing facade.
 
 The old flat module names (`bethy/main.py`, `bethy/whatsapp.py`, `bethy/bridge.py`, `bethy/agent.py`, `bethy/orchestrator.py`, `bethy/browser.py`, `bethy/db.py`) remain only as compatibility import shims — put new code in the canonical modules above.
 
@@ -34,7 +34,7 @@ Run the services through the console scripts (names are stable; targets live in 
 - `.venv/bin/bethy` — Cloud API webhook server.
 - `.venv/bin/bethy-bridge` — personal bridge reader.
 - `.venv/bin/bethy-credentials set <site>` — store a site login locally.
-- `.venv/bin/bethy-registry list|export|sync|add|remove|health|validate` — inspect or update the MCP catalog (`list`/`export`/`health`/`validate` are pure reads; `--json` on list/health/validate).
+- `.venv/bin/bethy-registry list|show|export|sync|add|remove|health|doctor|validate|enable|disable|trust` — inspect or update the MCP catalog (list/show/export/health/doctor/validate are pure reads; `--json` on list/show/health/doctor/validate/enable/disable/trust).
 
 Python 3.11+ is required. The personal account transport also needs the Go bridge, built by setup into `data/bridge-runtime/`.
 

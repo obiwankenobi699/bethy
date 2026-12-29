@@ -101,13 +101,17 @@ With one site profile, `check attendance` can omit the site name. Attendance rea
 Setup registers BETHY's own stdio MCP server and the source-built Pomerado minter in `data/mcp_registry.json`. BETHY's server offers `list_sites`, `check_attendance`, and `recall_memory`. Inspect or export the catalog with:
 
 ```sh
-.venv/bin/bethy-registry list
+.venv/bin/bethy-registry list [--search TEXT] [--enabled|--disabled] [--trust LEVEL] [--tool NAME] [--details]
+.venv/bin/bethy-registry show NAME [--full]   # one server; launch args only with --full
 .venv/bin/bethy-registry export
 .venv/bin/bethy-registry health        # per-server status, launches nothing
+.venv/bin/bethy-registry doctor        # health plus actionable fix hints
 .venv/bin/bethy-registry validate      # schema-check the live catalog file
+.venv/bin/bethy-registry enable|disable NAME  # reversible; entry stays recorded
+.venv/bin/bethy-registry trust NAME local|untrusted
 ```
 
-`export` prints standard `mcpServers` JSON for a compatible client. The catalog is schema-validated on every read and write (strict names, `stdio` transport only, no plaintext secrets — declare variable names in `requires_env` instead), entries carry `enabled`/`trust` metadata, and `list`/`health`/`validate` accept `--json` for scripts and the planned UI. Pomerado starts from `services/site_mcp/dist/` and offers tools to mint website integrations. Give its process `OPENAI_API_KEY` through the MCP client's environment; minting makes paid model calls. Follow [Pomerado's getting-started guide](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) for the client-specific connection and mint prompts. A completed integration is written under ignored `integrations/`; refresh the catalog with `.venv/bin/bethy-registry sync`. Its generated `mcp.mjs` and `mcp.json` are then registered as a local server.
+`export` prints standard `mcpServers` JSON for a compatible client. The catalog is schema-validated on every read and write (strict names, `stdio` transport only, no plaintext secrets — declare variable names in `requires_env` instead), entries carry `enabled`/`trust` metadata, and `list`/`show`/`health`/`doctor`/`validate`/`enable`/`disable`/`trust` accept `--json` (errors carry a stable `code`) for scripts and the planned UI. Summaries withhold launch arguments; the built-in server's `builtin` trust is fixed and no other entry may claim it. Pomerado starts from `services/site_mcp/dist/` and offers tools to mint website integrations. Give its process `OPENAI_API_KEY` through the MCP client's environment; minting makes paid model calls. Follow [Pomerado's getting-started guide](https://github.com/Pomerado/pomerado/blob/main/docs/getting-started.md) for the client-specific connection and mint prompts. A completed integration is written under ignored `integrations/`; refresh the catalog with `.venv/bin/bethy-registry sync`. Its generated `mcp.mjs` and `mcp.json` are then registered as a local server.
 
 `bethy/mcp/server.py` serves built-in tools; `bethy/mcp/registry.py` stores launch commands. To register another local stdio server, run `.venv/bin/bethy-registry add NAME EXECUTABLE [ARGS...]`; `remove NAME` removes it. BETHY's own `check_attendance` and `recall_memory` MCP tools are policy-gated through the Rust router; `list_sites` is a plain local read with no policy check. Clients using an exported catalog must enforce their own permissions. BETHY's WhatsApp dispatch does not plan, mint, or invoke arbitrary catalog tools on its own.
 

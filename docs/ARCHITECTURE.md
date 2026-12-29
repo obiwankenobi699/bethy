@@ -232,9 +232,17 @@ site.
 
 `bethy/mcp/registry.py` manages `data/mcp_registry.json`, the
 catalog of local MCP servers (console script `bethy-registry`, with
-`list` / `export` / `sync` / `add` / `remove` / `health` /
-`validate`). `list`, `export`, `health`, and `validate` are pure
-reads; `export` preserves all entry fields and makes defaults
+`list` / `show` / `export` / `sync` / `add` / `remove` / `health` /
+`doctor` / `validate` / `enable` / `disable` / `trust`). `list`,
+`show`, `export`, `health`, `doctor`, and `validate` are pure reads;
+`list` filters by search text, enabled state, trust, tool, and
+declared env names (`bethy/mcp/query.py`), and summaries withhold
+launch arguments. `enable`/`disable`/`trust` are idempotent,
+validated writes; the built-in entry's `builtin` trust is fixed and
+unclaimable by others. `bethy/mcp/api.py` is the structured
+(`ok` / `error.code`) facade the planned UI service will call — it
+never raises for expected registry problems and never returns launch
+arguments or secret values; `export` preserves all entry fields and makes defaults
 (transport, enabled, trust) explicit. `sync` reconciles entries
 managed from the Pomerado integrations directory (deletions
 included), never overwrites a manually added server, and registers
@@ -257,7 +265,8 @@ copy (logged, never silent), or is reported as an actionable
 `RegistryError`, never a traceback. `bethy/mcp/health.py` reports
 per-server status (command present/executable, trust, enabled,
 validation issues) and an overall ok/degraded/error without launching
-anything; this is the surface the planned local Next.js UI will read
+anything, and `doctor` adds actionable fix hints naming the exact
+command to run; this is the surface the planned local Next.js UI will read
 (see `docs/ENHANCEMENT_PLAN.md`).
 
 ## Setup and service updates
