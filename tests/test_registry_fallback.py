@@ -136,3 +136,37 @@ def test_invalid_utf8_recovers_from_backup(settings):
     write_registry({"servers": {"good": {"command": "/bin/true"}}}, settings)
     registry_path(settings).write_bytes(b'{"servers": {"x": "\xff\xfe"}}')
     assert "good" in read_registry(settings)["servers"]
+
+
+def test_backup_symlink_is_replaced_not_followed(settings, tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do not touch")
+    write_registry({"servers": {"a": {"command": "/bin/true"}}}, settings)
+    backup = registry_path(settings).with_name("mcp_registry.json.bak")
+    backup.symlink_to(victim)
+    write_registry({"servers": {"b": {"command": "/bin/true"}}}, settings)
+    assert victim.read_text() == "do not touch"
+    assert not backup.is_symlink()
+    assert json.loads(backup.read_text())["servers"].keys() == {"a"}
+
+
+def test_recovery_replaces_registry_symlink_not_its_target(settings, tmp_path):
+    from bethy.mcp.registry import read_registry
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("{corrupt")
+    write_registry({"servers": {"a": {"command": "/bin/true"}}}, settings)
+    write_registry({"servers": {"a": {"command": "/bin/true"}}}, settings)
+    path = registry_path(settings)
+    path.unlink()
+    path.symlink_to(victim)
+    assert "a" in read_registry(settings)["servers"]
+    assert victim.read_text() == "{corrupt"
+    assert not path.is_symlink()
+
+
+def test_write_leaves_no_temp_files(settings):
+    write_registry({"servers": {"a": {"command": "/bin/true"}}}, settings)
+    write_registry({"servers": {"b": {"command": "/bin/true"}}}, settings)
+    leftovers = [p.name for p in settings.data_dir.iterdir() if ".tmp" in p.name]
+    assert leftovers == []

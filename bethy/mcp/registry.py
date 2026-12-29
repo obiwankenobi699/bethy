@@ -107,6 +107,43 @@ def _load_registry_file(path: Path) -> dict:
     return _parse_registry(text, path)
 
 
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Replace path with data atomically: temp + fsync + rename.
+
+    The temp file is unique and in the same directory, so concurrent
+    writers cannot clobber each other's staging file and the rename
+    stays on one filesystem. ``os.replace`` replaces a symlink itself
+    rather than following it, so a planted symlink at the target can
+    never redirect the write onto another file. The result is always
+    a regular file with mode 0600, and the directory is fsynced so
+    the rename itself survives a crash.
+    """
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle, temporary_name = tempfile.mkstemp(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp"
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    _fsync_directory(path.parent)
+
+
 def _recover_from_backup(path: Path) -> dict | None:
     """Restore the last-known-good copy over a bad/missing registry.
 
@@ -123,9 +160,10 @@ def _recover_from_backup(path: Path) -> dict | None:
     logger.warning(
         "Registry %s was missing or corrupt; recovered from %s", path, backup
     )
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    shutil.copyfile(backup, path)
-    os.chmod(path, 0o600)
+    # Atomic restore: a crash mid-recovery must not leave a torn
+    # registry, and a symlink planted at the registry path is
+    # replaced, never followed onto its target.
+    _atomic_write_bytes(path, backup.read_bytes())
     return registry
 
 
@@ -171,32 +209,13 @@ def write_registry(registry: dict, settings: Settings | None = None) -> None:
                 path,
             )
         else:
-            backup = _backup_path(path)
-            shutil.copyfile(path, backup)
-            os.chmod(backup, 0o600)
-    # Unique temp file in the same directory: concurrent writers
-    # cannot clobber each other's staging file, and os.replace stays
-    # on one filesystem. fsync before rename so a crash cannot leave
-    # a torn registry behind.
-    handle, temporary_name = tempfile.mkstemp(
-        dir=path.parent, prefix=path.name + ".", suffix=".tmp"
+            # The backup gets the same atomic treatment as the live
+            # file: copying in place could leave a torn .bak after a
+            # crash, and would follow a planted symlink.
+            _atomic_write_bytes(_backup_path(path), path.read_bytes())
+    _atomic_write_bytes(
+        path, (json.dumps(registry, indent=2) + "\n").encode("utf-8")
     )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(handle, "w") as stream:
-            stream.write(json.dumps(registry, indent=2) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temporary, 0o600)
-        temporary.replace(path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-    directory_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
 
 
 def register_builtin(python: Path, settings: Settings | None = None) -> None:
