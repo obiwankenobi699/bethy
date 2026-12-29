@@ -8,7 +8,8 @@ the system behaves, this file wins — and the other file has a bug.
 BETHY (**B**ot for **E**veryday **T**asks, **H**elping **Y**ou) is an
 owner-only WhatsApp assistant for two things: attendance lookup on
 configured web portals, and explicit local memory (notes the owner
-tells it to remember). There is no LLM, no planner, and no dashboard.
+tells it to remember). There is no LLM and no planner; a local-first Next.js UI is planned
+(`docs/ENHANCEMENT_PLAN.md`) but not present yet.
 Commands are routed deterministically.
 
 ## Message flow
@@ -231,14 +232,33 @@ site.
 
 `bethy/mcp/registry.py` manages `data/mcp_registry.json`, the
 catalog of local MCP servers (console script `bethy-registry`, with
-`list` / `export` / `sync` / `add` / `remove`). `list` and `export`
-are pure reads; `export` preserves all entry fields. `sync`
-reconciles entries managed from the Pomerado integrations directory
-(deletions included), never overwrites a manually added server, and
-registers nothing when no Node/mise runtime exists. Writes are
-atomic (temporary file + replace, mode 0600, previous file kept as
-`.bak`); a corrupt registry is recovered from the backup or reported
-as an actionable `RegistryError`, never a traceback.
+`list` / `export` / `sync` / `add` / `remove` / `health` /
+`validate`). `list`, `export`, `health`, and `validate` are pure
+reads; `export` preserves all entry fields and makes defaults
+(transport, enabled, trust) explicit. `sync` reconciles entries
+managed from the Pomerado integrations directory (deletions
+included), never overwrites a manually added server, and registers
+nothing when no Node/mise runtime exists.
+
+Because entries name executables, the catalog is validated like
+security-sensitive configuration (`bethy/mcp/validation.py`): strict
+server names, allowlisted fields, `stdio`-only transport, bounded
+strings/lists, environment-variable *names* only in `requires_env`,
+and rejection of plaintext secret-looking values. Invalid entries are
+refused on write and treated as corruption on read. Entries carry
+`enabled` and `trust` (`builtin` / `local` / `untrusted`) metadata;
+legacy entries without them load with defaults applied on read.
+
+Writes are atomic (unique temporary file + fsync + replace, mode
+0600) and keep the last *good* state as `.bak` — a corrupt current
+file never overwrites a good backup. A corrupt, schema-invalid,
+oversized, or missing registry recovers from that last-known-good
+copy (logged, never silent), or is reported as an actionable
+`RegistryError`, never a traceback. `bethy/mcp/health.py` reports
+per-server status (command present/executable, trust, enabled,
+validation issues) and an overall ok/degraded/error without launching
+anything; this is the surface the planned local Next.js UI will read
+(see `docs/ENHANCEMENT_PLAN.md`).
 
 ## Setup and service updates
 

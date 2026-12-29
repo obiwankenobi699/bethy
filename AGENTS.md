@@ -15,11 +15,11 @@ BETHY's Python package is in `bethy/`:
 - `store/` — SQLite persistence package (`database.py`, `credentials_store.py`, `message_log.py`, `memories.py`) behind the `Store` facade.
 - `credentials.py` — Fernet-encrypted site logins; failures are typed `CredentialError`s with secret-free messages.
 - `attendance.py` — Playwright login + attendance read; failures are typed `AttendanceError`s.
-- `mcp/server.py` — stdio MCP tools (`list_sites`, `check_attendance`, `recall_memory`); `mcp/registry.py` — the local MCP server catalog.
+- `mcp/server.py` — stdio MCP tools (`list_sites`, `check_attendance`, `recall_memory`); `mcp/registry.py` — the local MCP server catalog; `mcp/validation.py` — its schema (strict names, stdio-only, no plaintext secrets); `mcp/health.py` — pure-read health/validate reporting.
 
 The old flat module names (`bethy/main.py`, `bethy/whatsapp.py`, `bethy/bridge.py`, `bethy/agent.py`, `bethy/orchestrator.py`, `bethy/browser.py`, `bethy/db.py`) remain only as compatibility import shims — put new code in the canonical modules above.
 
-`router/` holds the Rust router (crate and binary `bethy-router`): `src/routing.rs` is the command grammar, `src/policy.rs` the policy engine, `src/main.rs` the stdio loop. `policy.yaml` is **active runtime policy** loaded by the router at startup — edit it as live security policy, never as documentation, and only reference tool labels the router actually emits (`memory.*`, `attendance.read`). `README.md` is the user manual. `docs/history/2026-11-26-hermes-design-study.md` is a superseded design study kept as history — do not treat it as current architecture. `sites.example.json` is the site profile template. There is no dashboard or web UI.
+`router/` holds the Rust router (crate and binary `bethy-router`): `src/routing.rs` is the command grammar, `src/policy.rs` the policy engine, `src/main.rs` the stdio loop. `policy.yaml` is **active runtime policy** loaded by the router at startup — edit it as live security policy, never as documentation, and only reference tool labels the router actually emits (`memory.*`, `attendance.read`). `README.md` is the user manual. `docs/history/2026-11-26-hermes-design-study.md` is a superseded design study kept as history — do not treat it as current architecture. `sites.example.json` is the site profile template. There is no dashboard or web UI yet; the planned UI is a local-first Next.js web app (`docs/ENHANCEMENT_PLAN.md`), localhost-only, never in the WhatsApp message path.
 
 ## Build, Test, and Development Commands
 
@@ -34,7 +34,7 @@ Run the services through the console scripts (names are stable; targets live in 
 - `.venv/bin/bethy` — Cloud API webhook server.
 - `.venv/bin/bethy-bridge` — personal bridge reader.
 - `.venv/bin/bethy-credentials set <site>` — store a site login locally.
-- `.venv/bin/bethy-registry list|export|sync|add|remove` — inspect or update the MCP catalog (`list`/`export` are pure reads).
+- `.venv/bin/bethy-registry list|export|sync|add|remove|health|validate` — inspect or update the MCP catalog (`list`/`export`/`health`/`validate` are pure reads; `--json` on list/health/validate).
 
 Python 3.11+ is required. The personal account transport also needs the Go bridge, built by setup into `data/bridge-runtime/`.
 
