@@ -505,6 +505,109 @@ def write_export(
     return destination
 
 
+#: What import does when a name is already registered.
+IMPORT_CONFLICT_MODES = frozenset({"fail", "skip", "replace"})
+
+
+def import_registry(
+    document: object,
+    settings: Settings | None = None,
+    on_conflict: str = "fail",
+    trust: str = "untrusted",
+) -> dict:
+    """Import an ``mcpServers`` (or ``servers``) document into the catalog.
+
+    Import is the dangerous direction — the file names executables —
+    so it is all-or-nothing and grants nothing by itself:
+
+    - the whole document is schema-validated before anything writes
+      (strict names, stdio only, no plaintext secrets, no unknown
+      fields); one bad entry rejects the entire import;
+    - the built-in ``bethy`` entry can never be imported;
+    - trust and enablement in the file are ignored for new entries:
+      they land with the caller's ``trust`` (default ``untrusted``)
+      and disabled, until the owner promotes/enables them. A
+      ``replace`` keeps the existing entry's trust/enabled, because
+      the owner already vetted that name;
+    - name conflicts (including case-only differences) follow
+      ``on_conflict``: ``fail`` (default, nothing writes), ``skip``,
+      or ``replace``.
+
+    Returns {"added": [...], "replaced": [...], "skipped": [...]}.
+    """
+    if on_conflict not in IMPORT_CONFLICT_MODES:
+        raise RegistryError(
+            f"unknown conflict mode {on_conflict!r} "
+            f"(choose from {', '.join(sorted(IMPORT_CONFLICT_MODES))})"
+        )
+    if trust not in ("local", "untrusted"):
+        raise RegistryError(
+            "imported servers may only start as 'local' or 'untrusted'"
+        )
+    if not isinstance(document, dict):
+        raise RegistryError("import document must be a JSON object")
+    keys = set(document)
+    if keys == {"mcpServers"}:
+        imported = document["mcpServers"]
+    elif keys == {"servers"}:
+        imported = document["servers"]
+    else:
+        raise RegistryError(
+            "import document must contain exactly one of "
+            "'mcpServers' or 'servers'"
+        )
+    if not isinstance(imported, dict):
+        raise RegistryError("imported servers must be a JSON object")
+    if "bethy" in imported:
+        raise RegistryError(
+            "the built-in 'bethy' server cannot be imported; "
+            "remove it from the document"
+        )
+    issues = validate_registry({"servers": imported})
+    if issues:
+        shown = "; ".join(issues[:5])
+        if len(issues) > 5:
+            shown += f"; and {len(issues) - 5} more"
+        raise RegistryError(f"refusing to import an invalid catalog: {shown}")
+    with registry_lock(settings):
+        registry = read_registry(settings)
+        servers = registry.setdefault("servers", {})
+        existing_by_folded = {name.casefold(): name for name in servers}
+        conflicts = {
+            name: existing_by_folded[name.casefold()]
+            for name in imported
+            if name.casefold() in existing_by_folded
+        }
+        if conflicts and on_conflict == "fail":
+            names = ", ".join(sorted(conflicts))
+            raise RegistryError(
+                f"import conflicts with already-registered server(s): "
+                f"{names}; use --on-conflict skip or replace"
+            )
+        added, replaced, skipped = [], [], []
+        for name in sorted(imported):
+            entry = dict(imported[name])
+            existing_name = conflicts.get(name)
+            if existing_name is not None and on_conflict == "skip":
+                skipped.append(name)
+                continue
+            if existing_name is not None:
+                previous = servers.pop(existing_name)
+                entry["trust"] = previous.get("trust", "local")
+                entry["enabled"] = previous.get("enabled", True)
+                replaced.append(name)
+            else:
+                entry["trust"] = trust
+                entry["enabled"] = False
+                added.append(name)
+            entry.setdefault("transport", "stdio")
+            entry.setdefault("args", [])
+            servers[name] = entry
+        if added or replaced:
+            write_registry(registry, settings)
+        return {"added": added, "replaced": replaced, "skipped": skipped}
+
+
 def _default_integrations_root() -> Path:
     return REPO_ROOT / "integrations"
 

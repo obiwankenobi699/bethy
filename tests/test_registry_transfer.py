@@ -94,3 +94,112 @@ def test_cli_export_to_file(monkeypatch, settings, tmp_path, capsys):
     assert "a" in json.loads(destination.read_text())["mcpServers"]
     with pytest.raises(SystemExit):
         _run_cli(monkeypatch, settings, ["export", "--output", str(destination)])
+
+
+def test_import_lands_disabled_and_untrusted(settings):
+    from bethy.mcp.registry import import_registry
+
+    result = import_registry(
+        {
+            "mcpServers": {
+                "mine": {
+                    "command": "/bin/true",
+                    "args": [],
+                    "trust": "local",
+                    "enabled": True,
+                }
+            }
+        },
+        settings,
+    )
+    assert result == {"added": ["mine"], "replaced": [], "skipped": []}
+    entry = read_registry(settings)["servers"]["mine"]
+    # The file's trust/enablement claims are ignored for new entries.
+    assert entry["trust"] == "untrusted"
+    assert entry["enabled"] is False
+
+
+def test_import_is_all_or_nothing_on_invalid_entry(settings):
+    from bethy.mcp.registry import import_registry
+
+    write_registry({"servers": {"keep": {"command": "/bin/true"}}}, settings)
+    with pytest.raises(RegistryError, match="refusing to import"):
+        import_registry(
+            {
+                "mcpServers": {
+                    "fine": {"command": "/bin/true"},
+                    "evil": {"command": "/bin/true", "api_key": "sk-live"},
+                }
+            },
+            settings,
+        )
+    assert list(read_registry(settings)["servers"]) == ["keep"]
+
+
+def test_import_conflict_modes(settings):
+    from bethy.mcp.registry import import_registry
+
+    write_registry(
+        {
+            "servers": {
+                "mine": {
+                    "command": "/bin/true",
+                    "trust": "local",
+                    "enabled": True,
+                }
+            }
+        },
+        settings,
+    )
+    document = {"mcpServers": {"Mine": {"command": "/bin/false"}}}
+    with pytest.raises(RegistryError, match="conflicts"):
+        import_registry(document, settings)
+    skipped = import_registry(document, settings, on_conflict="skip")
+    assert skipped["skipped"] == ["Mine"]
+    replaced = import_registry(document, settings, on_conflict="replace")
+    assert replaced["replaced"] == ["Mine"]
+    entry = read_registry(settings)["servers"]["Mine"]
+    assert entry["command"] == "/bin/false"
+    # Replace keeps the owner-vetted trust/enablement of the old entry.
+    assert entry["trust"] == "local"
+    assert entry["enabled"] is True
+
+
+def test_import_refuses_builtin_and_bad_documents(settings):
+    from bethy.mcp.registry import import_registry
+
+    with pytest.raises(RegistryError, match="built-in"):
+        import_registry(
+            {"mcpServers": {"bethy": {"command": "/bin/true"}}}, settings
+        )
+    for document in ([], {"nope": {}}, {"mcpServers": {}, "servers": {}}):
+        with pytest.raises(RegistryError):
+            import_registry(document, settings)
+    with pytest.raises(RegistryError, match="conflict mode"):
+        import_registry({"mcpServers": {}}, settings, on_conflict="merge")
+    with pytest.raises(RegistryError, match="only start as"):
+        import_registry({"mcpServers": {}}, settings, trust="builtin")
+
+
+def test_export_import_roundtrip_preserves_launch_fields(settings):
+    from bethy.mcp.registry import import_registry
+
+    original = {
+        "servers": {
+            "mine": {
+                "command": "/bin/true",
+                "args": ["--serve"],
+                "requires_env": ["OPENAI_API_KEY"],
+                "tools": ["recall"],
+                "description": "mine",
+            }
+        }
+    }
+    result = import_registry(export_registry(original), settings, trust="local")
+    assert result["added"] == ["mine"]
+    entry = read_registry(settings)["servers"]["mine"]
+    assert entry["args"] == ["--serve"]
+    assert entry["requires_env"] == ["OPENAI_API_KEY"]
+    assert entry["tools"] == ["recall"]
+    assert entry["trust"] == "local"
+    assert entry["enabled"] is False  # owner enables after import
