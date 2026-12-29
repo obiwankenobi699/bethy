@@ -1,6 +1,6 @@
 # BETHY — Bot for Everyday Tasks, Helping You
 
-BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit local memory. It receives messages through either Meta's official Cloud API or a local Go bridge for a personal linked account. A persistent Rust router (`bethy-router`) routes commands and applies `policy.yaml`; Python handles attendance reads, encrypted credentials, memory, and replies. Website MCP generation is available through the included Pomerado source. How the system fits together is documented in `docs/ARCHITECTURE.md`; the earlier design study is preserved as history in `docs/history/2026-11-26-hermes-design-study.md`. Ongoing enhancement work (a local-first Next.js UI, MCP registry hardening, and stronger fallbacks) is planned in `docs/ENHANCEMENT_PLAN.md`, and the staged manual test checklist lives in `docs/TESTING.md`.
+BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit local memory. It receives messages through either Meta's official Cloud API or a local Go bridge for a personal linked account. A persistent Rust router (`bethy-router`) routes commands and applies `policy.yaml`; Python handles attendance reads, encrypted credentials, memory, and replies. Website MCP generation is available through the included Pomerado source. How the system fits together is documented in `docs/ARCHITECTURE.md`; the earlier design study is preserved as history in `docs/history/2026-11-26-hermes-design-study.md`. The 2026-12-29 enhancement sprint (local-first Next.js UI, MCP registry hardening, and stronger fallbacks) is recorded in `docs/ENHANCEMENT_PLAN.md`, and the staged manual test checklist lives in `docs/TESTING.md`.
 
 ## Repository layout
 
@@ -12,7 +12,7 @@ BETHY is an owner-only WhatsApp assistant for attendance lookup and explicit loc
 | `services/site_mcp/` | Pomerado source for generating website MCP integrations |
 | `services/whatsapp_bridge/` | WhatsApp bridge source for a personal linked account |
 | `scripts/` | Local setup (`setup.py` + `build_steps.py`) and service source updates (`update_services.py`) |
-| `docs/` | `ARCHITECTURE.md` (single source of truth), `TESTING.md` (staged test checklist), `ENHANCEMENT_PLAN.md` (UI/registry roadmap), and `history/` (superseded design study) |
+| `docs/` | `ARCHITECTURE.md` (single source of truth), `TESTING.md` (staged test checklist), `ENHANCEMENT_PLAN.md` (sprint record), and `history/` (superseded design study) |
 | `tests/` | Python test suite (pytest) |
 | `data/`, `integrations/` | Ignored runtime state and generated site integrations |
 
@@ -121,7 +121,7 @@ Setup registers BETHY's own stdio MCP server and the source-built Pomerado minte
 
 ## Local UI
 
-BETHY's interface is WhatsApp; alongside it there is now a **local-first Next.js dashboard** in `apps/web/` for Linux and macOS — not a native desktop app — because the core already runs as local Python/MCP services and a UI only needs a thin localhost API in front of them. It shows registry status/health, MCP registry list/detail views, a system configuration panel (attendance sites, router, bridge, Cloud API, storage — booleans and site names only), and a read-only memory recall page, with explicit loading, empty, degraded, validation, and error states (API down, registry recovered from backup, corrupt catalog, unreadable database). It is read-only: registry mutations stay on the `bethy-registry` CLI and memory remember/forget stay on WhatsApp.
+BETHY's interface is WhatsApp; alongside it there is now a **local-first Next.js dashboard** in `apps/web/` for Linux and macOS — not a native desktop app — because the core already runs as local Python/MCP services and a UI only needs a thin localhost API in front of them. It shows registry status/health, MCP registry list/detail views, a system configuration panel (attendance sites, router, bridge, Cloud API, storage — booleans and site names only), and a read-only memory recall page, with explicit loading, empty, degraded, validation, and error states (API down, registry recovered from backup, corrupt catalog, unreadable database). It is read-only by deliberate decision: registry mutations stay on the `bethy-registry` CLI and memory remember/forget stay on WhatsApp, where the validated paths already apply — a browser mutation surface would need its own auth story for no gain on a single-owner local tool (see `docs/ARCHITECTURE.md`).
 
 Run both loopback-only processes, then open <http://127.0.0.1:3100>:
 
@@ -136,10 +136,45 @@ Both bind `127.0.0.1` only and reject non-loopback `Host` headers; the API refus
 
 BETHY prefers a specific, actionable failure over a silent one:
 
-- **MCP registry**: writes are atomic (temp file, `0600`, rename) and keep a last-known-good `data/mcp_registry.json.bak`. A corrupt registry is recovered from that backup and the recovery is logged; if both copies are unreadable, the CLI reports exactly how to fix or reset it instead of printing a traceback.
-- **Attendance**: portal login failures, unexpected redirects, and timeouts return typed, secret-free replies naming the next step (for example re-saving the login with `bethy-credentials set <site>`).
-- **Policy**: actions the router marks `ASK` do not execute — there is no approval flow yet, and BETHY says so rather than pretending.
-- **Setup**: prerequisites are checked before anything mutates (`python scripts/setup.py --check` changes nothing), and the optional Pomerado step degrades to a warning with a working core.
+- **MCP registry**: the catalog is schema-validated on every read and
+  write (strict names, `stdio` only, no plaintext secrets, bounded
+  size). Writes are atomic (temp file, fsync, `0600`, rename), never
+  follow symlinks, serialize on a file lock, and keep a
+  last-known-good `data/mcp_registry.json.bak` — a corrupt current
+  file can never overwrite a good backup. A corrupt, invalid,
+  oversized, or missing registry recovers from that backup and the
+  recovery is logged (and shown in `bethy-registry health` and on the
+  dashboard); if both copies are unreadable, `bethy-registry doctor`
+  reports exactly how to fix or reset it instead of a traceback.
+  Import is all-or-nothing and grants nothing: new entries land
+  disabled and untrusted until you promote them.
+- **Dashboard/API down**: the Next.js UI and `bethy-ui-api` are
+  observers. If the API is stopped, the dashboard renders an explicit
+  unavailable state naming the start command; if both are stopped,
+  WhatsApp commands are completely unaffected. A corrupt registry,
+  missing/unreadable memory database, or unparsable `sites.json`
+  renders as a named degraded state, never a crash, and viewing the
+  dashboard creates no files. Non-loopback binds, `Host` headers, and
+  `BETHY_API_URL` values are refused outright.
+- **Memory**: recall (WhatsApp and dashboard) is a bounded read;
+  a missing database is an honest empty result. Notes are plaintext
+  in SQLite — do not store passwords or tokens as memories.
+- **Attendance**: portal login failures, unexpected redirects, and
+  timeouts return typed, secret-free replies naming the next step
+  (for example re-saving the login with `bethy-credentials set <site>`).
+  CAPTCHA/OTP/SSO portals are refused by design, not retried blindly.
+- **Router/policy**: actions the router marks `ASK` do not execute —
+  there is no approval flow yet, and BETHY says so rather than
+  pretending. If the router subprocess dies or desyncs, the Python
+  client respawns it on the next exchange.
+- **Bridge/transport**: the personal bridge's REST port stays on
+  localhost; duplicate message IDs are answered once, and a crashed
+  reader's in-flight claims become retryable instead of wedging.
+- **Setup**: prerequisites are checked before anything mutates
+  (`python scripts/setup.py --check` changes nothing), and the
+  optional Pomerado step degrades to a warning with a working core.
+  Service-source updates back up durably and swap
+  both-services-or-neither (see below).
 
 ## Updating service source
 
@@ -175,4 +210,4 @@ The Python test suite lives in `tests/` and runs from the repository root with t
 python -m pytest
 ```
 
-It covers the router protocol, dispatch, policy, dedupe lifecycle, store, credentials, attendance (Playwright faked — no real portal), the shared pipeline, the registry, setup/updater safety, renames/shims, and docs consistency. The Rust router's unit tests run with `cargo test` in `router/`. Pomerado's own build scripts and checks remain in `services/site_mcp/`. To validate a local build without running feature tests, use `python scripts/setup.py --bridge` and `git diff --check`.
+It covers the router protocol, dispatch, policy, dedupe lifecycle, store, credentials, attendance (Playwright faked — no real portal), the shared pipeline, the registry (validation, fallback/recovery, import/export, health/doctor), the dashboard API and its integration seams, setup/updater safety, renames/shims, and docs consistency. The dashboard has its own checks — `cd apps/web && npm test && npm run typecheck && npm run lint && npm run build` (vitest covers the loopback guard, payload sanitising, route handlers, and panel states). The Rust router's unit tests run with `cargo test` in `router/`. Pomerado's own build scripts and checks remain in `services/site_mcp/`. To validate a local build without running feature tests, use `python scripts/setup.py --bridge` and `git diff --check`. The staged manual checklist (including a dashboard fallback drill) is `docs/TESTING.md`.
