@@ -39,7 +39,20 @@ SYNC_SOURCE = "pomerado"
 
 
 class RegistryError(RuntimeError):
-    """The registry file is unreadable and could not be recovered."""
+    """The registry file is unreadable and could not be recovered.
+
+    ``code`` is the stable machine-readable category the CLI ``--json``
+    errors and the UI API surface; the message stays human-actionable
+    and secret-free.
+    """
+
+    code = "registry_error"
+
+
+class ServerNotFoundError(RegistryError):
+    """The named server is not in the catalog."""
+
+    code = "not_found"
 
 
 def registry_path(settings: Settings | None = None) -> Path:
@@ -282,6 +295,63 @@ def sync_integrations(root: Path, settings: Settings | None = None) -> list[str]
             del servers[name]
     write_registry(registry, settings)
     return found
+
+
+def _entry_or_raise(registry: dict, name: str) -> dict:
+    entry = registry.get("servers", {}).get(name)
+    if entry is None:
+        raise ServerNotFoundError(f"server '{name}' is not registered")
+    return entry
+
+
+def set_enabled(
+    name: str, enabled: bool, settings: Settings | None = None
+) -> dict:
+    """Enable or disable one server. Idempotent; returns the change.
+
+    Disabling is the safe alternative to removal: the entry, its trust
+    metadata, and its launch command stay recorded, but health and
+    export mark it disabled so clients must not launch it. The
+    built-in server may be disabled too — the change is reversible
+    and the owner is the authority over their own catalog.
+    """
+    registry = read_registry(settings)
+    entry = _entry_or_raise(registry, name)
+    changed = entry.get("enabled", True) is not enabled
+    if changed:
+        entry["enabled"] = enabled
+        write_registry(registry, settings)
+    return {"name": name, "enabled": enabled, "changed": changed}
+
+
+def set_trust(name: str, trust: str, settings: Settings | None = None) -> dict:
+    """Set one server's trust level. Idempotent; returns the change.
+
+    Trust is owner-asserted metadata, never inferred: promoting an
+    ``untrusted`` entry to ``local`` is an explicit act. The built-in
+    server's trust is fixed at ``builtin``, and no other entry may
+    claim it — that label means "ships with BETHY", not "trusted a
+    lot".
+    """
+    if trust not in TRUST_LEVELS:
+        raise RegistryError(
+            f"unknown trust level {trust!r} "
+            f"(choose from {', '.join(sorted(TRUST_LEVELS))})"
+        )
+    if name == "bethy" and trust != "builtin":
+        raise RegistryError("the built-in BETHY server's trust is fixed")
+    if name != "bethy" and trust == "builtin":
+        raise RegistryError("only the built-in BETHY server may be 'builtin'")
+    registry = read_registry(settings)
+    entry = _entry_or_raise(registry, name)
+    current = entry.get(
+        "trust", "builtin" if name == "bethy" else "local"
+    )
+    changed = current != trust
+    if changed:
+        entry["trust"] = trust
+        write_registry(registry, settings)
+    return {"name": name, "trust": trust, "changed": changed}
 
 
 def export_registry(registry: dict) -> dict:
