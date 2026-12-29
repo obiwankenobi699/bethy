@@ -24,6 +24,7 @@ import os
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bethy.config import Settings, load_settings
 from bethy.mcp.api import registry_overview, server_detail
@@ -37,6 +38,12 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+
+#: Longest registry filter value the dashboard API accepts. The web
+#: layer already truncates at this bound; enforcing it here too means
+#: a direct local caller gets a structured 400 instead of an
+#: unbounded search string.
+MAX_FILTER_CHARS = 128
 
 
 def _scrub(value):
@@ -93,11 +100,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "message": "BETHY UI API only answers loopback hosts",
                     },
                 },
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
+
+    @app.exception_handler(StarletteHTTPException)
+    async def structured_http_error(request: Request, exc) -> JSONResponse:
+        # Unknown routes and wrong methods get the same ok/error
+        # shape as every other dashboard response, never FastAPI's
+        # default {"detail": ...} body the web client cannot render.
+        code = "not_found" if exc.status_code == 404 else "invalid_request"
+        if exc.status_code == 405:
+            code = "method_not_allowed"
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "ok": False,
+                "error": {
+                    "code": code,
+                    "message": (
+                        "route not found"
+                        if exc.status_code == 404
+                        else "method not allowed; the dashboard API is read-only"
+                        if exc.status_code == 405
+                        else "invalid request"
+                    ),
+                },
+            },
+            headers=getattr(exc, "headers", None) or {},
+        )
 
     @app.get("/api/health")
     def health() -> dict:
@@ -117,6 +154,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tool: str | None = None,
         requires_env: str | None = None,
     ) -> JSONResponse:
+        for value in (q, trust, tool, requires_env):
+            if value is not None and len(value) > MAX_FILTER_CHARS:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_request",
+                            "message": (
+                                "registry filter is too long "
+                                f"(max {MAX_FILTER_CHARS} characters)"
+                            ),
+                        },
+                        "servers": [],
+                        "count": 0,
+                    },
+                )
         filters = {
             key: value
             for key, value in {

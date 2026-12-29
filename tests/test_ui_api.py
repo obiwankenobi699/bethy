@@ -192,3 +192,36 @@ def test_new_endpoints_keep_host_guard_and_read_only(client):
         refused = client.get(path, headers={"host": "evil.example.com"})
         assert refused.status_code == 403
         assert client.post(path, json={}).status_code == 405
+
+
+def test_forbidden_host_response_carries_security_headers(client):
+    response = client.get(
+        "/api/registry", headers={"host": "evil.example.com"}
+    )
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_unknown_route_and_wrong_method_are_structured(client):
+    missing = client.get("/api/nope")
+    assert missing.status_code == 404
+    assert missing.json()["ok"] is False
+    assert missing.json()["error"]["code"] == "not_found"
+    wrong = client.post("/api/registry", json={})
+    assert wrong.status_code == 405
+    assert wrong.json()["error"]["code"] == "method_not_allowed"
+    assert "detail" not in wrong.json()
+
+
+def test_oversized_registry_filters_are_rejected(client):
+    for param in ("q", "trust", "tool", "requires_env"):
+        response = client.get("/api/registry", params={param: "x" * 129})
+        assert response.status_code == 400, param
+        body = response.json()
+        assert body["error"]["code"] == "invalid_request"
+        assert body["servers"] == []
+        # The rejected value is never echoed back.
+        assert "x" * 129 not in response.text
+    # At the bound is still a normal search.
+    assert client.get("/api/registry", params={"q": "x" * 128}).status_code == 200
