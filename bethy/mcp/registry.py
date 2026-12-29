@@ -35,6 +35,7 @@ from bethy.config import REPO_ROOT, Settings, load_settings
 from bethy.mcp.validation import (
     MAX_REGISTRY_BYTES,
     TRUST_LEVELS,
+    is_valid_server_name,
     loads_strict_json,
     validate_registry,
 )
@@ -342,7 +343,24 @@ def sync_integrations(root: Path, settings: Settings | None = None) -> list[str]
         if root.is_dir() and command is not None:
             for launcher in sorted(root.glob("*/mcp.mjs")):
                 name = launcher.parent.name
-                if not name.isidentifier() or not (launcher.parent / "mcp.json").is_file():
+                if not (launcher.parent / "mcp.json").is_file():
+                    continue
+                if not is_valid_server_name(name) or name == "bethy":
+                    logger.warning(
+                        "Skipping integration %r: not a valid server name",
+                        name,
+                    )
+                    continue
+                folded = {key.casefold(): key for key in servers}
+                folded.update({key.casefold(): key for key in found})
+                clash = folded.get(name.casefold())
+                if clash is not None and clash != name:
+                    logger.warning(
+                        "Skipping integration %s: name differs only by "
+                        "case from registered server %s",
+                        name,
+                        clash,
+                    )
                     continue
                 existing = servers.get(name)
                 if existing is not None and existing.get("source") != SYNC_SOURCE:
@@ -382,6 +400,61 @@ def sync_integrations(root: Path, settings: Settings | None = None) -> list[str]
                 del servers[name]
         write_registry(registry, settings)
         return found
+
+
+def add_server(
+    name: str,
+    executable: Path,
+    arguments: list[str] | None = None,
+    settings: Settings | None = None,
+) -> dict:
+    """Register one owner-chosen local server, under the registry lock.
+
+    The name must satisfy the same strict rule validation enforces
+    (hyphens allowed, unlike the old ``isidentifier`` check), must not
+    be the built-in, and must not collide with an existing entry even
+    by case. The executable must exist locally and be executable;
+    arguments are validated by the write (secret-shaped ones refuse).
+    """
+    if not is_valid_server_name(name) or name == "bethy":
+        raise RegistryError("choose a simple name other than bethy")
+    resolved = Path(executable).expanduser().resolve()
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise RegistryError("executable must be an existing local program")
+    with registry_lock(settings):
+        registry = read_registry(settings)
+        servers = registry.setdefault("servers", {})
+        clash = next(
+            (key for key in servers if key.casefold() == name.casefold()),
+            None,
+        )
+        if clash is not None:
+            raise RegistryError(
+                f"server '{clash}' is already registered; "
+                "remove it before re-adding"
+            )
+        servers[name] = {
+            "command": str(resolved),
+            "args": list(arguments or []),
+            "transport": "stdio",
+            "enabled": True,
+            "trust": "local",
+        }
+        write_registry(registry, settings)
+    return {"name": name, "command": str(resolved)}
+
+
+def remove_server(name: str, settings: Settings | None = None) -> dict:
+    """Remove one server under the registry lock; built-in is fixed."""
+    if name == "bethy":
+        raise RegistryError("the built-in BETHY server cannot be removed")
+    with registry_lock(settings):
+        registry = read_registry(settings)
+        servers = registry.setdefault("servers", {})
+        if servers.pop(name, None) is None:
+            raise ServerNotFoundError(f"server '{name}' is not registered")
+        write_registry(registry, settings)
+    return {"name": name, "removed": True}
 
 
 def _entry_or_raise(registry: dict, name: str) -> dict:
@@ -898,24 +971,9 @@ def main() -> None:
             else:
                 print(json.dumps(export_registry(registry), indent=2))
         elif args.command == "add":
-            if not args.name.isidentifier() or args.name == "bethy":
-                parser.error("choose a simple name other than bethy")
-            if args.name in servers:
-                parser.error(
-                    f"server '{args.name}' is already registered; "
-                    "remove it before re-adding"
-                )
-            executable = Path(args.executable).expanduser().resolve()
-            if not executable.is_file() or not os.access(executable, os.X_OK):
-                parser.error("executable must be an existing local program")
-            servers[args.name] = {
-                "command": str(executable),
-                "args": args.arguments,
-                "transport": "stdio",
-                "enabled": True,
-                "trust": "local",
-            }
-            write_registry(registry, settings)
+            add_server(
+                args.name, Path(args.executable), args.arguments, settings
+            )
         elif args.command in ("enable", "disable"):
             result = set_enabled(
                 args.name, args.command == "enable", settings
@@ -934,11 +992,7 @@ def main() -> None:
                 suffix = "" if result["changed"] else " (already)"
                 print(f"{result['name']}: trust={result['trust']}{suffix}")
         elif args.command == "remove":
-            if args.name == "bethy":
-                parser.error("the built-in BETHY server cannot be removed")
-            if servers.pop(args.name, None) is None:
-                parser.error("server not found")
-            write_registry(registry, settings)
+            remove_server(args.name, settings)
     except RegistryError as error:
         if getattr(args, "as_json", False):
             # Machine-readable error for the UI/scripts; the human
